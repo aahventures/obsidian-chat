@@ -13,8 +13,15 @@ import type { ChatSettings, SelectionScope } from "./types";
 import { DEFAULT_SETTINGS } from "./types";
 import { ChatSettingTab, getModelDisplayName } from "./settings";
 import { ObsidianChatView, VIEW_TYPE_CHAT } from "./ui/chat-view";
-import { SessionStore } from "./sessions";
+import { SessionStore, fromForkSessionsFile } from "./sessions";
 import { SessionSwitcherModal } from "./ui/session-switcher";
+
+/** Where versions up to 1.7.2 saved, whatever the config folder. */
+const LEGACY_STATE_PATH = ".obsidian/plugins/obsidian-chat/chat-state.json";
+/** Written by a fork of this plugin that had sessions first; imported once. */
+const FORK_STATE_PATH = ".obsidian/plugins/obsidian-chat/chat-sessions.json";
+/** Bursts of changes, like every message in a turn, become one write. */
+const SAVE_DEBOUNCE_MS = 500;
 
 export default class ChatPlugin extends Plugin {
   settings: ChatSettings = DEFAULT_SETTINGS;
@@ -24,15 +31,19 @@ export default class ChatPlugin extends Plugin {
    * history through a shared loop.
    */
   sessions!: SessionStore;
+  /** The last save failed and the user was told, so the next failure stays quiet. */
   private historySaveFailed = false;
   /** Set once the final save at unload is done. */
   private unloading = false;
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The save in progress. Saves run one at a time, since each re-reads the file. */
+  private saving: Promise<void> = Promise.resolve();
 
   async onload(): Promise<void> {
     await this.loadSettings();
 
     this.sessions = new SessionStore(this.app, this.settings);
-    this.sessions.onChange = () => void this.saveChatHistory();
+    this.sessions.onChange = () => this.requestSave();
     this.sessions.isOpen = (id) => this.isSessionOpen(id);
 
     // Restore persisted chat history
@@ -383,7 +394,7 @@ export default class ChatPlugin extends Plugin {
       // restart would bring the pane back on its previous session.
       this.app.workspace.requestSaveLayout();
       pane.focus();
-      void this.saveChatHistory();
+      this.requestSave();
       return pane;
     }
 
@@ -504,19 +515,41 @@ export default class ChatPlugin extends Plugin {
 
   // ─── Chat history persistence ─────────────────────────────────────────
 
+  /** The plugin's own folder: the config folder isn't always .obsidian. */
   private historyPath(): string {
     const directory = this.manifest.dir || `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
     return `${directory}/chat-state.json`;
   }
 
-  async saveChatHistory(): Promise<void> {
+  /** Save soon, folding a burst of changes into one write. */
+  requestSave(): void {
     if (this.unloading) return;
+    if (this.saveTimer !== null) clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      void this.saveChatHistory();
+    }, SAVE_DEBOUNCE_MS);
+  }
+
+  /** Save now, after any save already in progress. */
+  saveChatHistory(): Promise<void> {
+    if (this.saveTimer !== null) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    if (this.unloading) return this.saving;
+    this.saving = this.saving.then(() => this.writeChatHistory());
+    return this.saving;
+  }
+
+  private async writeChatHistory(): Promise<void> {
     try {
-      const state = this.sessions.toPersisted();
-      await this.app.vault.adapter.write(
-        this.historyPath(),
-        JSON.stringify(state)
-      );
+      const path = this.historyPath();
+      // Re-read first: another device may have added or deleted sessions since
+      // this one loaded, and the store merges rather than overwrites.
+      const onDisk = await this.readJson(path);
+      const state = this.sessions.toPersisted(onDisk);
+      await this.app.vault.adapter.write(path, JSON.stringify(state));
       this.historySaveFailed = false;
     } catch {
       if (!this.historySaveFailed) {
@@ -531,20 +564,36 @@ export default class ChatPlugin extends Plugin {
     try {
       const adapter = this.app.vault.adapter;
       const path = this.historyPath();
-      const legacy = ".obsidian/plugins/obsidian-chat/chat-state.json";
-      let source = path;
-      // The legacy location belongs to this plugin only. Never overwrite a
-      // current file, even when that file is unreadable or malformed.
-      if (!(await adapter.exists(path)) && path !== legacy && await adapter.exists(legacy)) {
-        source = legacy;
+      // Only when there's no current file at all: one that's there but
+      // unreadable isn't replaced by the older copy.
+      const fromLegacy =
+        path !== LEGACY_STATE_PATH && !(await adapter.exists(path)) && (await adapter.exists(LEGACY_STATE_PATH));
+      const state = await this.readJson(fromLegacy ? LEGACY_STATE_PATH : path);
+      // Coming from the fork that had sessions first: import its file, unless
+      // chat-state.json is already in the multi-session shape (then that's the
+      // newer one). Its file is left in place so going back loses nothing.
+      const multi = Array.isArray((state as { sessions?: unknown } | null)?.sessions);
+      if (!multi) {
+        const fork = fromForkSessionsFile(await this.readJson(FORK_STATE_PATH));
+        if (fork && fork.sessions.length > 0) {
+          this.sessions.restore(fork);
+          return;
+        }
       }
-      const raw = await adapter.read(source);
       // Handles both the multi-session shape and the older single
       // conversation, which is migrated into one session.
-      this.sessions.restore(JSON.parse(raw));
-      if (source !== path) await this.saveChatHistory();
+      this.sessions.restore(state);
+      if (fromLegacy) await this.saveChatHistory();
     } catch {
-      // No saved state or parse error — start fresh
+      // Unreadable state: start fresh
+    }
+  }
+
+  private async readJson(path: string): Promise<unknown> {
+    try {
+      return JSON.parse(await this.app.vault.adapter.read(path));
+    } catch {
+      return null;
     }
   }
 
