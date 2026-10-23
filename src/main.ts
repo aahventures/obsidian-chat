@@ -10,7 +10,7 @@ import {
   type WorkspaceLeaf,
 } from "obsidian";
 import type { ChatSettings, SelectionScope } from "./types";
-import { DEFAULT_SETTINGS } from "./types";
+import { DEFAULT_SETTINGS, resolveModel } from "./types";
 import { ChatSettingTab, getModelDisplayName } from "./settings";
 import { ObsidianChatView, VIEW_TYPE_CHAT } from "./ui/chat-view";
 import { SessionStore, fromForkSessionsFile } from "./sessions";
@@ -603,10 +603,11 @@ export default class ChatPlugin extends Plugin {
     const saved = (await this.loadData()) || {};
     this.settings = Object.assign({}, DEFAULT_SETTINGS, saved);
 
-    // An explicitly empty model is a saved custom-model choice.
+    // With no saved model, the default is the provider's own. An explicitly
+    // empty one is a saved choice, and resolveModel fills it in per request.
     if (!("model" in saved)) {
-      this.settings.model = this.settings.provider === "anthropic" ? DEFAULT_SETTINGS.model
-        : this.settings.provider === "openai" ? "gpt-5.3-codex" : "";
+      this.settings.model =
+        this.settings.provider === "custom" ? "" : resolveModel({ ...this.settings, model: "" });
     }
 
     // Load API key for the current provider from SecretStorage
@@ -622,7 +623,7 @@ export default class ChatPlugin extends Plugin {
     await this.saveData(toSave);
 
     // Update every chat pane's header with the new model name
-    const modelName = getModelDisplayName(this.settings.provider, this.settings.model);
+    const modelName = getModelDisplayName(this.settings.provider, resolveModel(this.settings));
     for (const view of this.getChatViews()) view.updateModel(modelName);
   }
 
