@@ -78,8 +78,7 @@
   // Selection scope (shown as a pill above input)
   let selection = $state<SelectionScope | null>(null);
 
-  // ask_user support
-  let askUserResolve: ((value: string) => void) | null = $state(null);
+  // Suggested answers to the pending ask_user question, as buttons above the input.
   let askUserOptions = $state<Array<{ questionId: number; text: string }>>([]);
   let askUserQuestionId = 0;
 
@@ -215,17 +214,10 @@
     textareaEl?.focus();
   }
 
-  /** Release a paused agent when its turn is aborted, without sending an answer. */
-  export function cancelAskUser(): void {
-    const resolve = askUserResolve;
-    askUserResolve = null;
-    askUserOptions = [];
-    resolve?.("");
-  }
-
   export function setInputEnabled(enabled: boolean): void {
     inputEnabled = enabled;
     awaitingAnswer = false;
+    askUserOptions = [];
     placeholder = enabled ? "Ask anything..." : "Reply in progress...";
   }
 
@@ -363,27 +355,16 @@
     onSend(text, currentSelection);
   }
 
-  /** Consume exactly one answer before the awaiting callback resumes. */
-  function answerAskUser(text: string): boolean {
-    const resolve = askUserResolve;
-    if (!resolve || !inputEnabled) return false;
-    askUserResolve = null;
-    askUserOptions = [];
-    // The promise continuation will resume the agent; lock immediately so a
-    // double tap or Enter cannot start a second user turn during that gap.
-    setInputEnabled(false);
-    addUserMessage(text);
-    resolve(text);
-    return true;
-  }
-
+  /**
+   * A tapped suggestion answers through `onSend`, as typing it would. The
+   * session locks the input before `onSend` returns, so a second tap finds
+   * nothing to answer. A separately typed draft and the selection stay.
+   */
   function handleAskUserOption(choice: { questionId: number; text: string }): void {
-    if (!askUserResolve || !inputEnabled || choice.questionId !== askUserQuestionId ||
+    if (!awaitingAnswer || !inputEnabled || choice.questionId !== askUserQuestionId ||
         !askUserOptions.some((option) => option.text === choice.text)) return;
-    // A choice is an explicit answer. Do not discard separately typed draft
-    // text or consume the note selection that belongs to the next user turn.
     textareaEl?.focus();
-    answerAskUser(choice.text);
+    onSend(choice.text, null);
   }
 
   // ─── [[ file links ────────────────────────────────────────────────────
@@ -1118,6 +1099,25 @@
     </div>
   {/if}
 
+  <!-- Keep the live region mounted so assistive technology announces the change. -->
+  <div role="status" aria-atomic="true">
+    {#if awaitingAnswer}
+      <div class="ochat-answer-status">Waiting for your answer</div>
+    {/if}
+  </div>
+  {#if awaitingAnswer && askUserOptions.length > 0}
+    <div class="ochat-answer-options" role="group" aria-label="Suggested answers">
+      {#each askUserOptions as choice (choice.questionId + ":" + choice.text)}
+        <button
+          type="button"
+          class="ochat-answer-option"
+          onmousedown={keepFocus}
+          onclick={() => handleAskUserOption(choice)}
+        >{choice.text}</button>
+      {/each}
+    </div>
+  {/if}
+
   <!-- [[ file menu, or / skill menu -->
   {#if menuOpen}
     <div class="ochat-mention-menu" bind:this={menuEl}>
@@ -1136,25 +1136,6 @@
     </div>
   {/if}
 
-  <!-- Keep the live region mounted so assistive technology announces the change. -->
-  <div role="status" aria-atomic="true">
-    {#if askUserResolve}
-      <div class="ochat-answer-status">Waiting for your answer</div>
-    {/if}
-  </div>
-  {#if askUserResolve && askUserOptions.length > 0}
-    <div class="ochat-answer-options" role="group" aria-label="Suggested answers">
-      {#each askUserOptions as choice (choice.questionId + ":" + choice.text)}
-        <button
-          type="button"
-          class="ochat-answer-option"
-          onmousedown={keepFocus}
-          onclick={() => handleAskUserOption(choice)}
-        >{choice.text}</button>
-      {/each}
-    </div>
-  {/if}
-
   <!-- Input bar -->
   <div class="ochat-input-bar">
     <textarea
@@ -1162,7 +1143,7 @@
       bind:this={textareaEl}
       bind:value={inputText}
       {placeholder}
-      aria-label={askUserResolve ? "Answer the question" : "Chat message"}
+      aria-label={awaitingAnswer ? "Answer the question" : "Chat message"}
       rows="1"
       onkeydown={handleKeydown}
       oninput={handleInput}
@@ -1178,7 +1159,7 @@
         class="ochat-send-btn"
         onmousedown={keepFocus}
         onclick={handleSend}
-        aria-label={askUserResolve ? "Send answer" : "Send message"}
+        aria-label={awaitingAnswer ? "Send answer" : "Send message"}
       >
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"></line><polyline points="5 12 12 5 19 12"></polyline></svg>
       </button>

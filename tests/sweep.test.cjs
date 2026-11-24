@@ -1,14 +1,22 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const fs = require('node:fs');
+const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
 function load(file, mocks = {}, globals = {}) {
   const exports = {};
   vm.runInNewContext(ts.transpileModule(fs.readFileSync(file, 'utf8'), {compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022}}).outputText,
-    {exports, require: name => { if (name in mocks) return mocks[name]; throw Error(name); }, console, ...globals});
+    {exports, require: name => { if (name in mocks) return mocks[name];
+      // Anything else of the plugin's own is the real module.
+      if (name.startsWith('.')) return load(path.join(path.dirname(file), name + '.ts'), mocks, globals);
+      throw Error(name); }, console, ...globals});
   return exports;
 }
+// The base classes the plugin's own modals extend.
+const modals = {Modal: class {}, SuggestModal: class {}, AbstractInputSuggest: class {}, FuzzySuggestModal: class {}};
+// A turn scans the skills folder before its first request.
+const tick = () => new Promise(resolve => setImmediate(resolve));
 const registry = load('src/tools/registry.ts');
 function executor(globals) { return load('src/tools/executor.ts', {obsidian: {normalizePath: p => p, TFile: class {}}, './registry': registry}, globals).executeTool; }
 for (const hasMatches of [true, false]) {
@@ -100,7 +108,7 @@ test('attachments fill only remaining search slots after notes', async () => {
 function pluginFixture(adapter = {}) {
   const notices = [];
   const types = load('src/types.ts');
-  const {default: Plugin} = load('src/main.ts', {obsidian: {Plugin: class {}, Notice: function(text) {notices.push(text);}}, './types': types, './settings': {}, './ui/chat-view': {}, './sessions': {}});
+  const {default: Plugin} = load('src/main.ts', {obsidian: {...modals, Plugin: class {}, Notice: function(text) {notices.push(text);}}, './types': types, './settings': {}, './ui/chat-view': {}, './sessions': {}});
   const plugin = new Plugin();
   plugin.app = {vault: {configDir: '.config', adapter}, secretStorage: {getSecret: () => ''}};
   plugin.manifest = {dir: '.config/plugins/obsidian-chat', id: 'obsidian-chat'};
@@ -138,8 +146,10 @@ test('stopped API request cannot overwrite a newer OpenAI chain', async () => {
   const loop = new AgentLoop({}, {});
   const callbacks = {onThinking(){}, onResponse(){}, onError(){}};
   const old = loop.run('old', callbacks);
+  await tick();
   loop.clear();
   const current = loop.run('current', callbacks);
+  await tick();
   pending[1].state.previousResponseId = 'current'; pending[1].resolve({content: []}); await current;
   pending[0].state.previousResponseId = 'stale'; pending[0].resolve({content: []}); await old;
   assert.equal(loop.exportOpenAIState().previousResponseId, 'current');
@@ -151,14 +161,14 @@ function settingsFixture() {
     constructor() {this.name = '';}
     setName(name) {this.name = name; return this;}
     setDesc() {return this;}
-    addDropdown(fn) {const c = {addOption(){return this;}, setValue(){return this;}, onChange(fn){this.change = fn; return this;}}; fn(c); controls.set(this.name, c); return this;}
+    addDropdown(fn) {const c = {addOption(){return this;}, setValue(){return this;}, setDisabled(){return this;}, onChange(fn){this.change = fn; return this;}}; fn(c); controls.set(this.name, c); return this;}
     addText(fn) {fn({inputEl: {}, setPlaceholder(){return this;}, setValue(){return this;}, onChange(){return this;}}); return this;}
     addToggle(fn) {fn({setValue(){return this;}, setDisabled(){return this;}, onChange(){return this;}}); return this;}
     addButton(fn) {const c = {setIcon(){return this;}, setTooltip(){return this;}, setButtonText(){return this;}, setDisabled(){return this;}, onClick(fn){this.click = fn; return this;}}; fn(c); controls.set(this.name + ' button', c); return this;}
   }
-  const {ChatSettingTab} = load('src/settings.ts', {obsidian: {Setting, PluginSettingTab: class {constructor(){this.containerEl = {empty(){}, createEl(){}};}}, Notice: function(text){notices.push(text);}, requestUrl: () => new Promise(resolve => pending.push(resolve))}});
+  const {ChatSettingTab} = load('src/settings.ts', {obsidian: {...modals, Setting, PluginSettingTab: class {constructor(){this.containerEl = {empty(){}, createEl(){}};}}, Notice: function(text){notices.push(text);}, requestUrl: () => new Promise(resolve => pending.push(resolve))}});
   const plugin = {settings: {provider: 'custom', baseUrl: 'https://example.invalid', apiKey: 'synthetic', model: ''}, saveSettings: async () => {}};
-  const tab = new ChatSettingTab({}, plugin); tab.display();
+  const tab = new ChatSettingTab({}, plugin); tab.displaySkills = () => {}; tab.display();
   return {tab, plugin, pending, notices, refresh: () => controls.get('Model button').click()};
 }
 test('failed custom discovery reports failure and never selects a fallback', async () => {
@@ -217,6 +227,7 @@ for (const provider of ['anthropic', 'custom']) {
       const loop = new AgentLoop({}, settings);
       loop.openaiState.previousResponseId = 'previous';
       const run = loop.run('message', {onThinking(){}, onResponse(){}, onError(){}});
+      await tick();
       if (outcome === 'stopped') loop.abort();
       reject(new Error('failed')); await run;
       assert.equal(loop.exportOpenAIState().previousResponseId, null);
