@@ -331,9 +331,9 @@ export class SessionStore {
         this.emit(session, { kind: "tool-result", toolId, toolName: name, result });
       },
 
-      onResponse: (text) => {
+      onResponse: (text, cited) => {
         this.emit(session, { kind: "thinking", on: false });
-        this.append(session, { type: "assistant", text });
+        this.append(session, { type: "assistant", text, ...(cited ?? {}) });
       },
 
       onAskUser: (question, options = []) => {

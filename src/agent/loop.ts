@@ -8,7 +8,9 @@ import type {
   SelectionScope,
   ToolResult,
   WebSearch,
-  WebSource,
+  ReplySources,
+  Cite,
+  UnifiedResponse,
 } from "../types";
 import { resolveModel } from "../types";
 import { sendMessage } from "../api/client";
@@ -90,17 +92,35 @@ function searchResult(search: WebSearch): ToolResult {
   };
 }
 
-/** Markdown for the pages a reply cites, after it; nothing when it cites none. */
-export function sourcesFooter(sources: WebSource[]): string {
-  if (sources.length === 0) return "";
-  // The title is shown as typed: markdown punctuation and "<" are escaped, so
-  // brackets can't end the link text and nothing renders as formatting, HTML,
-  // or Obsidian's math ($), highlights (==) or comments (%%).
-  // Spaces and parentheses would end the URL.
-  const title = (t: string) => t.replace(/\s+/g, " ").trim().replace(/([\\`*_{}\[\]<>()#+!|~$=%^])/g, "\\$1");
-  const url = (u: string) => u.replace(/ /g, "%20").replace(/\(/g, "%28").replace(/\)/g, "%29");
-  const lines = sources.map((s, i) => `${i + 1}. [${title(s.title)}](${url(s.url)})`);
-  return `\n\n---\n**Sources**\n${lines.join("\n")}`;
+/**
+ * A reply's text, joined from its text blocks, with the pages it cites and a
+ * marker for each citation at the end of the passage it backs (before any
+ * trailing space, so the marker sits against the words). None when it cites
+ * nothing. `parts` are the response's non-empty text blocks, in order, which is
+ * how the adapters count `textIndex`.
+ */
+export function citedReply(
+  parts: string[],
+  response: Pick<UnifiedResponse, "sources" | "citations">
+): { text: string; cited?: ReplySources } {
+  const text = parts.join("");
+  const sources = response.sources ?? [];
+  if (sources.length === 0) return { text };
+  const ends: number[] = [];
+  let at = 0;
+  for (const part of parts) {
+    ends.push(at + part.trimEnd().length);
+    at += part.length;
+  }
+  const cites: Cite[] = [];
+  for (const c of response.citations ?? []) {
+    const end = ends[c.textIndex];
+    if (end === undefined || !sources[c.source]) continue;
+    // One marker per page per passage; the first quote is enough to check it.
+    if (cites.some((x) => x.at === end && x.source === c.source)) continue;
+    cites.push({ at: end, source: c.source, ...(c.quote ? { quote: c.quote } : {}) });
+  }
+  return { text, cited: { sources, cites } };
 }
 
 /**
@@ -418,9 +438,10 @@ export class AgentLoop {
       const hasAskUser = toolCalls.some((tc) => tc.name === "ask_user");
       // Shown with the pages it cites, so a claim can be checked. Only on screen:
       // the history keeps the text as the model wrote it.
-      const shown = () => textParts.join("") + sourcesFooter(response.sources ?? []);
+      const reply = () => citedReply(textParts, response);
       if (textParts.length > 0 && toolCalls.length > 0 && !hasAskUser) {
-        callbacks.onResponse(shown());
+        const { text, cited } = reply();
+        callbacks.onResponse(text, cited);
       }
 
       // Append assistant message to history. Not an empty one (a response that
@@ -431,7 +452,8 @@ export class AgentLoop {
       // If no tool calls, we're done
       if (toolCalls.length === 0) {
         if (textParts.length > 0) {
-          callbacks.onResponse(shown());
+          const { text, cited } = reply();
+          callbacks.onResponse(text, cited);
           if (response.stopReason === "pause_turn") {
             callbacks.onError("The web search stopped before the answer was finished, so it may be incomplete. Ask again, or narrow the question.");
           }

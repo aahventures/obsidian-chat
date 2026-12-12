@@ -2,7 +2,7 @@
   import { tick } from "svelte";
   import type { App, Component as ObsidianComponent, TFile } from "obsidian";
   import { Keymap, MarkdownRenderer, Menu, Notice, Platform, displayTooltip, parseLinktext, prepareFuzzySearch, setIcon, setTooltip } from "obsidian";
-  import type { NamedSkill, ToolResult, SelectionScope, ContextUsage } from "../types";
+  import type { NamedSkill, ToolResult, SelectionScope, ContextUsage, WebSource, Cite } from "../types";
   import { isWebUrl, withoutTracking } from "../types";
   import type { ContextBudget } from "../api/compaction";
   import { lineDiff } from "../util/diff";
@@ -19,6 +19,10 @@
     selection?: SelectionScope;
     /** On a user message: the skills it named that ran, shown as chips. */
     skills?: NamedSkill[];
+    /** On a reply: the pages it cites, listed under it. */
+    sources?: WebSource[];
+    /** On a reply: where in its text each page is cited. */
+    cites?: Cite[];
   }
 
   interface Props {
@@ -153,8 +157,33 @@
     }
   }
 
-  export function addAssistantMessage(text: string): void {
-    messages.push({ id: nextId++, type: "assistant", text });
+  /**
+   * A reply, with the pages it cites if it was saved with them. They come from
+   * the saved chat, which another device or version may have written, so what
+   * doesn't check out is left out rather than breaking the reply.
+   */
+  export function addAssistantMessage(text: string, saved?: { sources?: unknown; cites?: unknown }): void {
+    const sources = recordedSources(saved?.sources);
+    const cites = recordedCites(saved?.cites, sources.length, text.length);
+    messages.push({ id: nextId++, type: "assistant", text, sources, cites });
+  }
+
+  function recordedSources(raw: unknown): WebSource[] {
+    if (!Array.isArray(raw)) return [];
+    return raw.flatMap((s) =>
+      s && isWebUrl(s.url) ? [{ url: s.url, title: typeof s.title === "string" && s.title ? s.title : s.url }] : []
+    );
+  }
+
+  function recordedCites(raw: unknown, sourceCount: number, textLength: number): Cite[] {
+    if (!Array.isArray(raw)) return [];
+    return raw.flatMap((c) => {
+      const ok =
+        Number.isInteger(c?.at) && c.at >= 0 && c.at <= textLength &&
+        Number.isInteger(c?.source) && c.source >= 0 && c.source < sourceCount;
+      if (!ok) return [];
+      return [{ at: c.at, source: c.source, ...(typeof c.quote === "string" && c.quote ? { quote: c.quote } : {}) }];
+    });
   }
 
   export function addToolCall(name: string, input: Record<string, unknown>): number {
@@ -817,6 +846,174 @@
     }
   }
 
+  /**
+   * Stand-ins for citation markers while the text is rendered: one private-use
+   * character each, which markdown leaves alone and a code highlighter can't
+   * split. Swapped for the markers once the text is in the page.
+   */
+  const MARKER_BASE = 0xe100;
+  const MARKER_MAX = 0x400;
+  const MARKER_CHARS = /[\ue100-\ue4ff]/;
+
+  /**
+   * A reply rendered as markdown with a numbered marker after each passage
+   * that cites a page. Hover (or tap, on a phone) shows the page and the words
+   * quoted from it; a click points out the page in the Sources list below.
+   */
+  function citedMarkdown(node: HTMLElement, arg: { text: string; sources: WebSource[]; cites: Cite[] }) {
+    let drawn = 0;
+    const draw = async ({ text, sources, cites }: typeof arg) => {
+      const run = ++drawn;
+      const shown = cites.slice(0, MARKER_MAX);
+      // The markers at each spot, in order.
+      const spots = new Map<number, string>();
+      shown.forEach((c, i) => spots.set(c.at, (spots.get(c.at) ?? "") + String.fromCharCode(MARKER_BASE + i)));
+      // From the end, so the offsets still ahead are unchanged.
+      let marked = text;
+      for (const [at, chars] of [...spots].sort((a, b) => b[0] - a[0])) {
+        const before = marked.slice(0, at);
+        const line = before.slice(before.lastIndexOf("\n") + 1);
+        if (/^\s*(`{3,}|~{3,})/.test(line)) {
+          // After a code fence a marker on the same line would stop it closing,
+          // so it goes on a line of its own.
+          marked = before + "\n\n" + chars + marked.slice(at);
+        } else if (/^\s*\|.*\|\s*$/.test(line)) {
+          // At the end of a table row: inside its last cell, so the table holds.
+          const pipe = before.lastIndexOf("|");
+          marked = before.slice(0, pipe) + chars + before.slice(pipe) + marked.slice(at);
+        } else {
+          marked = before + chars + marked.slice(at);
+        }
+      }
+      // Off the page until it's done, so a draw that's been overtaken can't
+      // add to the node after a newer one has filled it.
+      const drawnEl = createDiv();
+      await MarkdownRenderer.render(app, marked, drawnEl, "", component);
+      if (run !== drawn) return;
+      placeMarkers(drawnEl, shown, sources);
+      untrackLinks(drawnEl);
+      node.replaceChildren(...Array.from(drawnEl.childNodes));
+    };
+    void draw(arg);
+    node.addEventListener("click", handleLinkClick);
+    node.addEventListener("auxclick", handleLinkClick);
+    return {
+      update(next: typeof arg) {
+        void draw(next);
+      },
+      destroy() {
+        drawn++;
+        node.removeEventListener("click", handleLinkClick);
+        node.removeEventListener("auxclick", handleLinkClick);
+      },
+    };
+  }
+
+  /** Swap each stand-in character in the rendered reply for its marker. */
+  function placeMarkers(node: HTMLElement, cites: Cite[], sources: WebSource[]): void {
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    const found: Text[] = [];
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (MARKER_CHARS.test(n.nodeValue ?? "")) found.push(n as Text);
+    }
+    for (const textNode of found) {
+      const value = textNode.nodeValue ?? "";
+      const out = document.createDocumentFragment();
+      let plain = "";
+      for (const ch of value) {
+        const i = ch.charCodeAt(0) - MARKER_BASE;
+        if (i < 0 || i >= MARKER_MAX) {
+          plain += ch;
+          continue;
+        }
+        out.append(plain);
+        plain = "";
+        const cite = cites[i];
+        const source = cite && sources[cite.source];
+        if (source) out.append(citeMarker(cite, source));
+      }
+      out.append(plain);
+      textNode.replaceWith(out);
+    }
+  }
+
+  /** One citation marker: the page's number in the Sources list. */
+  function citeMarker(cite: Cite, source: WebSource): HTMLElement {
+    const el = createEl("sup", { cls: "ochat-cite", text: String(cite.source + 1) });
+    el.dataset.source = String(cite.source);
+    const words = cite.quote ? plainQuote(cite.quote) : "";
+    const quote = words ? `\n“${words.length > 300 ? words.slice(0, 299) + "…" : words}”` : "";
+    const tip = `${source.title}\n${hostOf(source.url)}${quote}`;
+    setTooltip(el, tip, { delay: 300, placement: "top", classes: ["ochat-cite-tooltip"] });
+    // Whether its quote was showing when the finger went down: Obsidian closes
+    // a tooltip as the finger lifts, before the tap arrives.
+    let showingAtPress = false;
+    el.addEventListener("pointerdown", () => {
+      showingAtPress = !!el.doc.querySelector(".tooltip.ochat-cite-tooltip");
+    });
+    el.addEventListener("click", (e) => {
+      // Not the link it may sit inside.
+      e.preventDefault();
+      e.stopPropagation();
+      // A phone has no hover, so the first tap shows what hovering would, and
+      // a second tap on the same marker goes to its page, as a click does.
+      if (Platform.isMobile && typeof displayTooltip === "function" && !(showingAtPress && tappedCite === el)) {
+        tappedCite = el;
+        displayTooltip(el, tip, { placement: "top", classes: ["ochat-cite-tooltip"] });
+        pointOutSource(el, cite.source, false);
+        return;
+      }
+      tappedCite = null;
+      hideCiteTooltip(el.doc);
+      pointOutSource(el, cite.source, true);
+    });
+    return el;
+  }
+
+  /** The marker whose quote a tap showed, so a second tap on it goes to its page. */
+  let tappedCite: HTMLElement | null = null;
+
+  /**
+   * Close a marker's tooltip. Obsidian leaves one up while the chat scrolls,
+   * pointing at where the marker was, and has no call to close it, so it's
+   * removed (each one shown is a new element).
+   */
+  function hideCiteTooltip(doc: Document): void {
+    doc.querySelectorAll(".tooltip.ochat-cite-tooltip").forEach((t) => t.remove());
+  }
+
+  /**
+   * A quote as words: Anthropic quotes the page's own markdown, so its
+   * heading marks, list dashes, emphasis and link syntax would show as typed.
+   */
+  function plainQuote(quote: string): string {
+    return quote
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/^\s*([-*+]|>|\d+\.)\s+/gm, "")
+      .replace(/(^|\s)#{1,6}\s+/g, "$1")
+      .replace(/(\*\*|__|`)/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  /** Flash the page a marker cites in its reply's Sources list, scrolling to it on request. */
+  function pointOutSource(marker: HTMLElement, source: number, scroll: boolean): void {
+    const row = marker.closest(".ochat-assistant-msg")?.querySelector<HTMLElement>(`.ochat-sources li[data-source="${source}"]`);
+    if (!row) return;
+    if (scroll) row.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    row.removeClass("is-flashing");
+    // Restart the animation if it's still running from a click before.
+    void row.offsetWidth;
+    row.addClass("is-flashing");
+    window.setTimeout(() => row.removeClass("is-flashing"), 1600);
+  }
+
+  /** While a source is hovered, light up the markers in its reply that cite it. */
+  function markCites(row: HTMLElement, source: number, on: boolean): void {
+    const reply = row.closest(".ochat-assistant-msg");
+    reply?.querySelectorAll<HTMLElement>(`.ochat-cite[data-source="${source}"]`).forEach((m) => m.toggleClass("is-active", on));
+  }
+
   // Use action for markdown rendering
   function markdown(node: HTMLElement, text: string) {
     renderMarkdown(node, text);
@@ -1008,7 +1205,7 @@
   </div>
 
   <!-- Messages -->
-  <div class="ochat-messages" bind:this={messagesEl}>
+  <div class="ochat-messages" bind:this={messagesEl} onscroll={(e) => { tappedCite = null; hideCiteTooltip(e.currentTarget.doc); }}>
     {#each messages as msg (msg.id)}
       {#if msg.type === "user"}
         {#if msg.selection}
@@ -1027,7 +1224,28 @@
 
       {:else if msg.type === "assistant"}
         <div class="ochat-msg ochat-assistant-msg">
-          <div class="ochat-msg-content" use:markdown={msg.text ?? ""}></div>
+          {#if msg.cites?.length}
+            <div class="ochat-msg-content" use:citedMarkdown={{ text: msg.text ?? "", sources: msg.sources ?? [], cites: msg.cites }}></div>
+          {:else}
+            <div class="ochat-msg-content" use:markdown={msg.text ?? ""}></div>
+          {/if}
+          {#if msg.sources?.length}
+            <div class="ochat-sources">
+              <div class="ochat-sources-label">Sources</div>
+              <ol>
+                {#each msg.sources as source, i}
+                  <li
+                    data-source={i}
+                    onmouseenter={(e) => markCites(e.currentTarget, i, true)}
+                    onmouseleave={(e) => markCites(e.currentTarget, i, false)}
+                  >
+                    <a class="external-link" href={source.url} title={source.url} target="_blank" rel="noopener noreferrer" onclick={(e) => openExternal(source.url, e)}>{source.title}</a>
+                    <span class="ochat-search-host">{hostOf(source.url)}</span>
+                  </li>
+                {/each}
+              </ol>
+            </div>
+          {/if}
         </div>
 
       {:else if msg.type === "tool-call"}
@@ -1494,6 +1712,70 @@
   }
 
   /* ─── Tool Calls ────────────────────────────────────────────────────── */
+  /* Tinted in the accent colour, so it reads as something to hover or tap;
+     sup.ochat-cite outranks a theme's own sup rules. */
+  .ochat-msg-content :global(sup.ochat-cite) {
+    display: inline-block;
+    min-width: 1.5em;
+    margin-left: 2px;
+    padding: 0 5px;
+    border-radius: 8px;
+    background: var(--background-modifier-hover);
+    background: hsla(var(--interactive-accent-hsl), 0.15);
+    color: var(--text-accent);
+    font-size: 0.7em;
+    font-weight: var(--font-semibold);
+    line-height: 1.6;
+    text-align: center;
+    vertical-align: super;
+    text-decoration: none;
+    cursor: pointer;
+  }
+
+  .ochat-msg-content :global(sup.ochat-cite:hover),
+  .ochat-msg-content :global(sup.ochat-cite.is-active) {
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
+  }
+
+  /* A quote reads better ranged left than centred, Obsidian's default. */
+  :global(.tooltip.ochat-cite-tooltip) {
+    text-align: left;
+  }
+
+  .ochat-sources {
+    margin-top: 8px;
+    padding-top: 6px;
+    border-top: 1px solid var(--background-modifier-border);
+    font-size: var(--font-ui-smaller);
+  }
+
+  .ochat-sources-label {
+    color: var(--text-muted);
+    font-weight: var(--font-semibold);
+  }
+
+  .ochat-sources ol {
+    margin: 4px 0 0;
+    padding-left: 20px;
+  }
+
+  .ochat-sources li {
+    margin: 2px 0;
+    padding: 0 4px;
+    border-radius: 4px;
+    overflow-wrap: anywhere;
+  }
+
+  .ochat-sources li:global(.is-flashing) {
+    animation: ochat-source-flash 1.6s ease-out;
+  }
+
+  @keyframes ochat-source-flash {
+    0%, 40% { background: var(--text-highlight-bg); }
+    100% { background: transparent; }
+  }
+
   .ochat-search-query {
     color: var(--text-muted);
     overflow: hidden;

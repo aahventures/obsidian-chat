@@ -101,6 +101,29 @@ export interface UnifiedResponse {
   searches?: WebSearch[];
   /** Pages the response's text cites, once each, in the order first cited. */
   sources?: WebSource[];
+  /**
+   * Where the text cites them: each citation names its text block (counting
+   * only the non-empty text blocks in `content`, in order), the source by its
+   * index in `sources`, and the words quoted from the page, when the provider
+   * gives them (Anthropic does; OpenAI's replies link their sources inline).
+   */
+  citations?: Array<{ textIndex: number; source: number; quote?: string }>;
+}
+
+/**
+ * A citation marker in a reply as shown: after the character at `at` in its
+ * text, pointing at `sources[source]`, with the page's own words if known.
+ */
+export interface Cite {
+  at: number;
+  source: number;
+  quote?: string;
+}
+
+/** What a reply shows besides its text: the pages it cites, and where. */
+export interface ReplySources {
+  sources: WebSource[];
+  cites: Cite[];
 }
 
 /** A web page, as a search result or a citation. */
@@ -190,7 +213,8 @@ export interface AgentCallbacks {
   /** `id` is the tool_use id, so a result can be matched to its own call. */
   onToolCall: (id: string, name: string, input: Record<string, unknown>) => void;
   onToolResult: (id: string, name: string, result: ToolResult) => void;
-  onResponse: (text: string) => void;
+  /** A reply's text, with the pages it cites when it cites any. */
+  onResponse: (text: string, cited?: ReplySources) => void;
   onAskUser: (question: string, options?: readonly string[]) => Promise<string>;
   onError: (error: string) => void;
   /** History was trimmed before this turn's first call; `turns` user turns were dropped. */
@@ -249,6 +273,13 @@ export interface ChatHistoryEntry {
    * they ran, so its chips show what ran then, whatever the skills are now.
    */
   skills?: NamedSkill[];
+  /**
+   * On an "assistant" entry: the pages it cites, listed under it, and where
+   * in the text each is cited. Saved with it; checked when drawn, as another
+   * device or version may have written it.
+   */
+  sources?: WebSource[];
+  cites?: Cite[];
   /** The tool_use id, matching a result back to its call. */
   toolId?: string;
   toolName?: string;

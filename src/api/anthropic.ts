@@ -138,7 +138,7 @@ export async function sendAnthropicMessage(
       .map(fromAnthropicBlock)
       .filter((b): b is ContentBlock => b !== null),
     searches: searchesOf(blocks),
-    sources: citedSources(blocks),
+    ...citationsOf(blocks),
     stopReason: data.stop_reason === "end_turn" ? "end_turn" : data.stop_reason,
     model: typeof data.model === "string" ? data.model : undefined,
     usage: data.usage
@@ -166,7 +166,7 @@ interface AnthropicContentBlock {
   /** On a web_search_tool_result: the server_tool_use it answers. */
   tool_use_id?: string;
   /** On a text block: where its claims come from. */
-  citations?: Array<{ type?: string; url?: string; title?: string | null }> | null;
+  citations?: Array<{ type?: string; url?: string; title?: string | null; cited_text?: string }> | null;
   thinking?: string;
   id?: string;
   name?: string;
@@ -213,17 +213,31 @@ function searchesOf(blocks: AnthropicContentBlock[]): WebSearch[] {
   return searches;
 }
 
-/** The pages the text cites, once each, in the order first cited. */
-function citedSources(blocks: AnthropicContentBlock[]): WebSource[] {
-  const seen = new Map<string, WebSource>();
+/**
+ * The pages the text cites, once each, in the order first cited, and which
+ * text block cites which, with the words it quotes from the page. A text
+ * block is counted as fromAnthropicBlock keeps it: only when it has text.
+ */
+function citationsOf(blocks: AnthropicContentBlock[]): Pick<UnifiedResponse, "sources" | "citations"> {
+  const sources: WebSource[] = [];
+  const index = new Map<string, number>();
+  const citations: NonNullable<UnifiedResponse["citations"]> = [];
+  let textIndex = -1;
   for (const b of blocks) {
-    if (b.type !== "text" || !b.citations) continue;
-    for (const c of b.citations) {
-      if (c.type !== "web_search_result_location" || !isWebUrl(c.url) || seen.has(c.url)) continue;
-      seen.set(c.url, { title: c.title || c.url, url: c.url });
+    if (b.type !== "text" || !b.text) continue;
+    textIndex++;
+    for (const c of b.citations ?? []) {
+      if (c.type !== "web_search_result_location" || !isWebUrl(c.url)) continue;
+      let source = index.get(c.url);
+      if (source === undefined) {
+        source = sources.push({ title: c.title || c.url, url: c.url }) - 1;
+        index.set(c.url, source);
+      }
+      const quote = typeof c.cited_text === "string" ? c.cited_text.trim() : "";
+      citations.push({ textIndex, source, ...(quote ? { quote } : {}) });
     }
   }
-  return [...seen.values()];
+  return { sources, citations };
 }
 
 /**
