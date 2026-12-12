@@ -1095,6 +1095,52 @@
     window.open(url, "_blank");
   }
 
+  /**
+   * A label for a page that has no title (OpenAI's search results are bare
+   * addresses): its site and path, as `obsidian.md › changelog › v1-16`,
+   * which reads better than the full URL and already says the site. None
+   * when the page has a title of its own.
+   */
+  function untitledLabel(page: WebSource): string | null {
+    if (page.title && page.title !== page.url) return null;
+    try {
+      const url = new URL(page.url);
+      const parts = url.pathname.split("/").filter(Boolean).map((p) => {
+        try {
+          return decodeURIComponent(p);
+        } catch {
+          return p;
+        }
+      });
+      // The query too, as it can be what tells two pages apart (watch?v=…).
+      const query = withoutTracking(page.url).includes("?") ? new URL(withoutTracking(page.url)).search : "";
+      const label = [url.hostname.replace(/^www\./, ""), ...parts].join(" › ") + query;
+      const n = pdfPage(url.hash);
+      return (label.length > 90 ? label.slice(0, 89) + "…" : label) + (n ? `, p. ${n}` : "");
+    } catch {
+      return page.url;
+    }
+  }
+
+  /** A titled page's label: its title, and which page of a PDF the link opens at. */
+  function titledLabel(page: WebSource): string {
+    let n: string | null = null;
+    try {
+      n = pdfPage(new URL(page.url).hash);
+    } catch {
+      // Not a URL that parses: the title alone.
+    }
+    return n ? `${page.title} (p. ${n})` : page.title;
+  }
+
+  /**
+   * The page a link to a PDF opens at (`#page=15`), so results from one PDF
+   * don't all read the same.
+   */
+  function pdfPage(hash: string): string | null {
+    return /^#page=(\d+)/i.exec(hash)?.[1] ?? null;
+  }
+
   /** A link's site, so a result list shows where each page is from. */
   function hostOf(url: string): string {
     try {
@@ -1239,8 +1285,8 @@
                     onmouseenter={(e) => markCites(e.currentTarget, i, true)}
                     onmouseleave={(e) => markCites(e.currentTarget, i, false)}
                   >
-                    <a class="external-link" href={source.url} title={source.url} target="_blank" rel="noopener noreferrer" onclick={(e) => openExternal(source.url, e)}>{source.title}</a>
-                    <span class="ochat-search-host">{hostOf(source.url)}</span>
+                    <a class="external-link" href={source.url} title={source.url} target="_blank" rel="noopener noreferrer" onclick={(e) => openExternal(source.url, e)}>{untitledLabel(source) ?? titledLabel(source)}</a>
+                    {#if !untitledLabel(source)}<span class="ochat-search-host">{hostOf(source.url)}</span>{/if}
                   </li>
                 {/each}
               </ol>
@@ -1306,8 +1352,8 @@
               <ol class="ochat-search-results">
                 {#each msg.toolResult.links as link}
                   <li>
-                    <a class="external-link" href={link.url} title={link.url} target="_blank" rel="noopener noreferrer" onclick={(e) => openExternal(link.url, e)}>{link.title}</a>
-                    <span class="ochat-search-host">{hostOf(link.url)}</span>
+                    <a class="external-link" href={link.url} title={link.url} target="_blank" rel="noopener noreferrer" onclick={(e) => openExternal(link.url, e)}>{untitledLabel(link) ?? titledLabel(link)}</a>
+                    {#if !untitledLabel(link)}<span class="ochat-search-host">{hostOf(link.url)}</span>{/if}
                   </li>
                 {/each}
               </ol>
