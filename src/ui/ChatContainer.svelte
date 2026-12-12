@@ -56,6 +56,8 @@
 
   // ask_user support
   let askUserResolve: ((value: string) => void) | null = $state(null);
+  // Suggested answers for the pending question, shown as chips; may be empty.
+  let askUserOptions = $state<string[]>([]);
 
   // Sync model prop to local state (also updateable via setModel)
   $effect(() => {
@@ -114,8 +116,9 @@
     messages.push({ id: nextId++, type: "error", text });
   }
 
-  export function showAskUser(question: string): Promise<string> {
+  export function showAskUser(question: string, options: string[] = []): Promise<string> {
     addAssistantMessage(question);
+    askUserOptions = options;
     placeholder = "Type your answer...";
     inputEnabled = true;
     textareaEl?.focus();
@@ -129,7 +132,27 @@
   export function cancelAskUser(): void {
     const resolve = askUserResolve;
     askUserResolve = null;
+    askUserOptions = [];
     resolve?.("");
+  }
+
+  /** Answer the pending question: typed text and tapped chips both end here. */
+  function answerQuestion(text: string): void {
+    const resolve = askUserResolve;
+    if (!resolve) return;
+    addUserMessage(text);
+    askUserResolve = null;
+    askUserOptions = [];
+    resolve(text);
+  }
+
+  /**
+   * A tapped chip answers with its text. Focus stays where it was (the chip's
+   * mousedown is cancelled), so a tap on a phone doesn't raise the keyboard;
+   * anything typed in the input is left there.
+   */
+  function chooseOption(option: string): void {
+    answerQuestion(option);
   }
 
   export function setInputEnabled(enabled: boolean): void {
@@ -199,10 +222,7 @@
     textareaEl?.focus();
 
     if (askUserResolve) {
-      addUserMessage(text);
-      const resolve = askUserResolve;
-      askUserResolve = null;
-      resolve(text);
+      answerQuestion(text);
       return;
     }
 
@@ -503,6 +523,17 @@
       <div class="ochat-answer-status">Waiting for your answer</div>
     {/if}
   </div>
+  {#if askUserResolve && askUserOptions.length > 0}
+    <div class="ochat-answer-options" role="group" aria-label="Suggested answers">
+      {#each askUserOptions as option}
+        <button
+          class="ochat-answer-option"
+          onmousedown={keepFocus}
+          onclick={() => chooseOption(option)}
+        >{option}</button>
+      {/each}
+    </div>
+  {/if}
 
   <!-- Input bar -->
   <div class="ochat-input-bar">
@@ -915,6 +946,40 @@
     color: var(--text-normal);
     font-size: var(--font-ui-small);
     font-weight: var(--font-semibold);
+  }
+
+  /* Suggested answers: wrap onto more rows rather than scroll sideways, so
+     every choice is visible on a narrow phone. */
+  .ochat-answer-options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 0 12px 8px;
+    background: var(--background-secondary);
+    flex-shrink: 0;
+  }
+
+  .ochat-answer-option {
+    max-width: 100%;
+    min-height: 30px;
+    padding: 4px 12px;
+    border: 1px solid var(--interactive-accent);
+    border-radius: var(--radius-l);
+    background: var(--background-primary);
+    color: var(--text-normal);
+    font-size: var(--font-ui-small);
+    line-height: 1.3;
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    height: auto;
+    cursor: pointer;
+    box-shadow: none;
+  }
+
+  .ochat-answer-option:hover {
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
   }
 
   .ochat-input-bar {

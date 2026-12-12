@@ -236,13 +236,19 @@ export const TOOL_DEFINITIONS: UnifiedToolDef[] = [
   {
     name: "ask_user",
     description:
-      "Ask the user a clarifying question. Use this when you need more information before proceeding. The conversation will pause until the user responds.",
+      "Ask the user a clarifying question. Use this when you need more information before proceeding. The conversation will pause until the user responds. When the answer is likely one of a few short choices, list them in `options`; the user can tap one or type their own answer.",
     inputSchema: {
       type: "object",
       properties: {
         question: {
           type: "string",
           description: "The question to ask the user.",
+        },
+        options: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional. Two to four short suggested answers, each a few words, shown as buttons. The user can still type something else, so don't add an 'Other' option. Leave out for open-ended questions.",
         },
       },
       required: ["question"],

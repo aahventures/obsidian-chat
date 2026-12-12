@@ -109,7 +109,8 @@ export interface AgentCallbacks {
   onToolCall: (name: string, input: Record<string, unknown>) => void;
   onToolResult: (name: string, result: ToolResult) => void;
   onResponse: (text: string) => void;
-  onAskUser: (question: string) => Promise<string>;
+  /** `options` are suggested answers, present only when the model gave usable ones. */
+  onAskUser: (question: string, options?: string[]) => Promise<string>;
   onError: (error: string) => void;
 }
 

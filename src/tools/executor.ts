@@ -2,7 +2,7 @@ import { App, TFile, normalizePath } from "obsidian";
 import type { ToolResult } from "../types";
 import { TOOL_DEFINITIONS } from "./registry";
 
-type AskUserCallback = (question: string) => Promise<string>;
+type AskUserCallback = (question: string, options?: string[]) => Promise<string>;
 
 /** Each tool's `required` params, read once from its schema. */
 const REQUIRED_PARAMS = new Map(
@@ -540,6 +540,37 @@ async function askUser(
     return { result: "'question' parameter is required.", isError: true };
   }
 
-  const answer = await onAskUser(question);
+  const options = askUserOptions(input.options);
+  const answer = options.length > 0 ? await onAskUser(question, options) : await onAskUser(question);
   return { result: answer, isError: false };
+}
+
+/** More chips than this crowd the input on a phone. */
+const MAX_ASK_USER_OPTIONS = 6;
+
+/**
+ * The suggested answers worth showing: strings only, trimmed, no blanks or
+ * repeats, at most MAX_ASK_USER_OPTIONS. Anything unusable (absent, not an
+ * array, all blanks) leaves none, which is the plain free-text question. Some
+ * models send an array as a JSON string, so that is unpacked too.
+ */
+export function askUserOptions(raw: unknown): string[] {
+  let list = raw;
+  if (typeof list === "string") {
+    try {
+      list = JSON.parse(list);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+
+  const options: string[] = [];
+  for (const item of list) {
+    if (typeof item !== "string") continue;
+    const text = item.trim();
+    if (text && !options.includes(text)) options.push(text);
+    if (options.length === MAX_ASK_USER_OPTIONS) break;
+  }
+  return options;
 }

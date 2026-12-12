@@ -9,7 +9,7 @@ const ts = require('typescript');
 const component = fs.readFileSync('src/ui/ChatContainer.svelte', 'utf8');
 const script = component.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile('ChatContainer.ts', script, ts.ScriptTarget.Latest, true);
-const names = new Set(['handleSend', 'handleKeydown', 'keepFocus', 'resetHeight', 'setInputEnabled', 'focus', 'showAskUser', 'cancelAskUser', 'handleSessionChange']);
+const names = new Set(['handleSend', 'handleKeydown', 'keepFocus', 'resetHeight', 'setInputEnabled', 'focus', 'showAskUser', 'cancelAskUser', 'answerQuestion', 'chooseOption', 'handleSessionChange']);
 const declarations = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.has(node.name?.text));
 assert.equal(declarations.length, names.size);
 const handlers = ts.transpile(declarations.map(node => node.getText(ast).replace(/^export /, '')).join('\n'), { target: ts.ScriptTarget.ES2022 });
@@ -22,7 +22,7 @@ function fixture({ immediate = false } = {}) {
   const turns = [], callbacks = [], notices = [], sent = [], answers = [];
   const context = vm.createContext({
     inputText: '', inputEnabled: true, placeholder: 'Ask anything...', selection: null,
-    askUserResolve: null, textareaEl: { style: {}, focus() { active = 'textarea'; focusCalls++; } },
+    askUserResolve: null, askUserOptions: [], textareaEl: { style: {}, focus() { active = 'textarea'; focusCalls++; } },
     addUserMessage: text => answers.push(text),
     addAssistantMessage() {},
     onSend: (text, selection) => { sent.push({ text, selection }); pending = view.handleUserMessage(text, selection); },
@@ -237,4 +237,60 @@ test('a canceled question callback cannot disable the next turn’s pending answ
   f.turns[1]();
   await Promise.all([oldTurn, newTurn]);
   assert.equal(f.context.inputEnabled, true);
+});
+
+
+test('a question with options shows chips; tapping one answers without taking focus', async () => {
+  const f = fixture();
+  const answer = f.context.showAskUser('Which note?', ['Daily', 'Weekly']);
+  assert.deepEqual([...f.context.askUserOptions], ['Daily', 'Weekly']);
+  assert.equal(f.context.placeholder, 'Type your answer...');
+  f.context.inputText = 'half-typed';
+  f.moveFocus('other pane');
+  const focusBefore = f.focusCalls;
+  f.context.chooseOption('Weekly');
+  assert.equal(await answer, 'Weekly');
+  assert.deepEqual(f.answers, ['Weekly']);
+  assert.equal(f.context.askUserResolve, null);
+  assert.deepEqual([...f.context.askUserOptions], []);
+  assert.equal(f.active, 'other pane');
+  assert.equal(f.focusCalls, focusBefore);
+  assert.equal(f.context.inputText, 'half-typed');
+  assert.equal(f.sent.length, 0);
+});
+
+test('typing still answers a question that has options, and clears the chips', async () => {
+  const f = fixture();
+  const answer = f.context.showAskUser('Which note?', ['Daily', 'Weekly']);
+  f.send('neither, the monthly one');
+  assert.equal(await answer, 'neither, the monthly one');
+  assert.deepEqual([...f.context.askUserOptions], []);
+});
+
+test('stopping a question with options clears the chips; a stale chip does nothing', async () => {
+  const f = fixture({ immediate: true });
+  const answer = f.context.showAskUser('Which note?', ['Daily']);
+  f.view.handleStop();
+  assert.equal(await answer, '');
+  assert.deepEqual([...f.context.askUserOptions], []);
+  f.context.chooseOption('Daily');
+  assert.deepEqual(f.answers, []);
+});
+
+test('a question without options shows no chips', () => {
+  const f = fixture();
+  f.context.showAskUser('Which note?');
+  assert.deepEqual([...f.context.askUserOptions], []);
+  assert.equal(f.context.placeholder, 'Type your answer...');
+});
+
+test('the view passes options from the tool call through to the chips', async () => {
+  const f = fixture();
+  const turn = f.send('tidy my notes');
+  const question = f.callbacks[0].onAskUser('Which folder?', ['Inbox', 'Archive']);
+  assert.deepEqual([...f.context.askUserOptions], ['Inbox', 'Archive']);
+  f.context.chooseOption('Inbox');
+  assert.equal(await question, 'Inbox');
+  f.turns[0]();
+  await turn;
 });

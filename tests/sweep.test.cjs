@@ -267,3 +267,27 @@ test('large diff without common edges does not slice input arrays', () => {
   assert.equal(rows.slice(0, 1100).every(row => row.type === 'del'), true);
   assert.equal(rows.slice(1100).every(row => row.type === 'add'), true);
 });
+
+test('ask_user passes cleaned options, and a question alone keeps the old call', async () => {
+  const run = executor();
+  const calls = [];
+  const onAskUser = (...args) => { calls.push(args); return Promise.resolve('ok'); };
+  await run({}, 'ask_user', {question: 'Which?'}, onAskUser);
+  await run({}, 'ask_user', {question: 'Which?', options: [' A ', 'B', '', 'A', 3, null, '  ']}, onAskUser);
+  await run({}, 'ask_user', {question: 'Which?', options: '["X", "Y"]'}, onAskUser);
+  await run({}, 'ask_user', {question: 'Which?', options: 'not json'}, onAskUser);
+  await run({}, 'ask_user', {question: 'Which?', options: ['1', '2', '3', '4', '5', '6', '7']}, onAskUser);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    ['Which?'],
+    ['Which?', ['A', 'B']],
+    ['Which?', ['X', 'Y']],
+    ['Which?'],
+    ['Which?', ['1', '2', '3', '4', '5', '6']],
+  ]);
+});
+
+test('ask_user schema keeps question as the only required field', () => {
+  const tool = registry.TOOL_DEFINITIONS.find(t => t.name === 'ask_user');
+  assert.deepEqual([...tool.inputSchema.required], ['question']);
+  assert.equal(tool.inputSchema.properties.options.type, 'array');
+});
