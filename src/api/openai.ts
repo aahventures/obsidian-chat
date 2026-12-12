@@ -12,6 +12,7 @@ import type {
 import { resolveModel, isWebUrl, withoutTracking } from "../types";
 import { splitCachedInput } from "./usage";
 import { summariesAsText } from "./compaction";
+import { logApi, loggable } from "./debug";
 
 const DEFAULT_OPENAI_URL = "https://api.openai.com";
 
@@ -77,6 +78,7 @@ export async function sendOpenAIMessage(
   // doesn't carry forward the system prompt
   body.instructions = systemPrompt;
 
+  logApi(settings, "request", body);
   let response;
   try {
     response = await requestUrl({
@@ -98,6 +100,7 @@ export async function sendOpenAIMessage(
     throw new Error(`OpenAI request failed (${err.status || ""}): ${err.message || String(e)}`);
   }
 
+  if (settings.debugLog) logApi(settings, "response", loggable(response));
   if (response.status !== 200) {
     const errorBody = response.json?.error?.message || `HTTP ${response.status}`;
     throw new Error(`OpenAI API error (${response.status}): ${errorBody}`);
