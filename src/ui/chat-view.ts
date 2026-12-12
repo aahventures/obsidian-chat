@@ -259,7 +259,7 @@ export class ObsidianChatView extends ItemView {
           chat.addUserMessage(entry.text ?? "", entry.selection, entry.skills);
           break;
         case "assistant":
-          chat.addAssistantMessage(entry.text ?? "");
+          chat.addAssistantMessage(entry.text ?? "", entry);
           break;
         case "tool-call":
         case "tool-result": {
@@ -293,7 +293,7 @@ export class ObsidianChatView extends ItemView {
       case "message": {
         const entry = event.entry;
         if (entry.type === "user") chat.addUserMessage(entry.text ?? "", entry.selection, entry.skills);
-        else if (entry.type === "assistant") chat.addAssistantMessage(entry.text ?? "");
+        else if (entry.type === "assistant") chat.addAssistantMessage(entry.text ?? "", entry);
         else if (entry.type === "error") chat.addError(entry.text ?? "");
         else if (entry.type === "notice") chat.addNotice(entry.text ?? "");
         else if (entry.type === "tool-call" && entry.toolName) {
