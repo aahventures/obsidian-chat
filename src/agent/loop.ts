@@ -7,6 +7,8 @@ import type {
   AgentCallbacks,
   SelectionScope,
   ToolResult,
+  WebSearch,
+  WebSource,
 } from "../types";
 import { resolveModel } from "../types";
 import { sendMessage } from "../api/client";
@@ -67,6 +69,38 @@ export function trimToTurns(messages: UnifiedMessage[], max = messages.length): 
     if (!starts(messages[start])) return [];
   }
   return start === 0 ? messages : messages.slice(start);
+}
+
+/** A web search as a tool row's result: its pages as links, or why it failed. */
+function searchResult(search: WebSearch): ToolResult {
+  if (search.error) {
+    const code = search.error === "failed" ? "" : ` (${search.error})`;
+    return { result: `The search failed${code}.`, isError: true };
+  }
+  if (search.results.length === 0) {
+    return {
+      result: "The search ran, but the provider doesn't say which pages it found. The pages the reply used are listed under it.",
+      isError: false,
+    };
+  }
+  return {
+    result: search.results.map((r) => `${r.title}\n${r.url}`).join("\n\n"),
+    isError: false,
+    links: search.results,
+  };
+}
+
+/** Markdown for the pages a reply cites, after it; nothing when it cites none. */
+export function sourcesFooter(sources: WebSource[]): string {
+  if (sources.length === 0) return "";
+  // The title is shown as typed: markdown punctuation and "<" are escaped, so
+  // brackets can't end the link text and nothing renders as formatting, HTML,
+  // or Obsidian's math ($), highlights (==) or comments (%%).
+  // Spaces and parentheses would end the URL.
+  const title = (t: string) => t.replace(/\s+/g, " ").trim().replace(/([\\`*_{}\[\]<>()#+!|~$=%^])/g, "\\$1");
+  const url = (u: string) => u.replace(/ /g, "%20").replace(/\(/g, "%28").replace(/\)/g, "%29");
+  const lines = sources.map((s, i) => `${i + 1}. [${title(s.title)}](${url(s.url)})`);
+  return `\n\n---\n**Sources**\n${lines.join("\n")}`;
 }
 
 /**
@@ -351,6 +385,14 @@ export class AgentLoop {
         });
       }
 
+      // The provider's own web searches, as rows like any other tool, so it's
+      // plain to see whether a search ran. They ran before the reply's text.
+      for (const search of response.searches ?? []) {
+        const id = uniqueId("search-");
+        callbacks.onToolCall(id, "web_search", { query: search.query });
+        callbacks.onToolResult(id, "web_search", searchResult(search));
+      }
+
       // Process response content blocks
       const toolCalls: ContentBlock[] = [];
       const textParts: string[] = [];
@@ -366,20 +408,29 @@ export class AgentLoop {
       // Emit any text before tool calls (skip if ask_user is coming to avoid
       // rendering the question twice: once as text and once via showAskUser)
       const hasAskUser = toolCalls.some((tc) => tc.name === "ask_user");
+      // Shown with the pages it cites, so a claim can be checked. Only on screen:
+      // the history keeps the text as the model wrote it.
+      const shown = () => textParts.join("") + sourcesFooter(response.sources ?? []);
       if (textParts.length > 0 && toolCalls.length > 0 && !hasAskUser) {
-        callbacks.onResponse(textParts.join(""));
+        callbacks.onResponse(shown());
       }
 
-      // Append assistant message to history
-      this.messages.push({
-        role: "assistant",
-        content: summaryAt > 0 ? response.content.slice(summaryAt) : response.content,
-      });
+      // Append assistant message to history. Not an empty one (a response that
+      // was only server-side searches): the API rejects empty content.
+      const kept = summaryAt > 0 ? response.content.slice(summaryAt) : response.content;
+      if (kept.length > 0) this.messages.push({ role: "assistant", content: kept });
 
       // If no tool calls, we're done
       if (toolCalls.length === 0) {
         if (textParts.length > 0) {
-          callbacks.onResponse(textParts.join(""));
+          callbacks.onResponse(shown());
+          if (response.stopReason === "pause_turn") {
+            callbacks.onError("The web search stopped before the answer was finished, so it may be incomplete. Ask again, or narrow the question.");
+          }
+        } else if (response.stopReason === "pause_turn") {
+          // The server's search loop ran out of steps before it wrote anything.
+          // Its blocks aren't kept, so it can't be resumed; say so, not nothing.
+          callbacks.onError("The web search stopped before an answer was written. Ask again, or narrow the question.");
         }
         return;
       }
