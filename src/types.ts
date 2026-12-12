@@ -18,6 +18,8 @@ export interface ChatSettings {
    * context (Anthropic, for now). The context meter fills toward it.
    */
   compactAt: number;
+  /** Print each API request and response to the developer console. */
+  debugLog: boolean;
 }
 
 /** The model a request goes to when the setting is empty (as after a provider change). */
@@ -47,6 +49,7 @@ export const DEFAULT_SETTINGS: ChatSettings = {
   skillsFolder: "",
   // Where Codex compacts too. A 1M model could go on, at a cost on every request.
   compactAt: 200_000,
+  debugLog: false,
 };
 
 // ─── Unified Message Format ─────────────────────────────────────────────────

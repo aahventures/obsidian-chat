@@ -33,6 +33,7 @@ src/
     context-window.ts    # Model input limits for the context meter (built-in Claude table)
     compaction.ts        # Which requests compact on the server, and at what size
     usage.ts             # Normalizes token usage across adapters
+    debug.ts             # "Log API traffic": requests and responses to the console
   tools/
     registry.ts          # Tool definitions (JSON Schema)
     executor.ts          # Runs tools against Obsidian Vault APIs
