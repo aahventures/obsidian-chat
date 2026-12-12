@@ -1,4 +1,4 @@
-import { requestUrl } from "obsidian";
+import { requestUrl, type RequestUrlResponse } from "obsidian";
 import type {
   ChatSettings,
   UnifiedMessage,
@@ -63,11 +63,7 @@ export async function sendOpenAIMessage(
     parameters: t.inputSchema,
   }));
 
-  if (settings.enableWebSearch) {
-    apiTools.push({ type: "web_search_preview" });
-  }
-
-  if (apiTools.length > 0) {
+  if (apiTools.length > 0 || settings.enableWebSearch) {
     body.tools = apiTools;
   }
 
@@ -75,8 +71,84 @@ export async function sendOpenAIMessage(
   // doesn't carry forward the system prompt
   body.instructions = systemPrompt;
 
+  // A search's result pages come only when asked for, with the newer
+  // web_search tool. If OpenAI turns that down, the request goes again the
+  // way it always did, and it isn't asked again this session: one wasted
+  // request at most, never a broken chat.
+  const asksForPages = settings.enableWebSearch && !pagesRefusedBy.has(model);
+  let response = await postResponse(settings, baseUrl, withSearch(body, settings.enableWebSearch, asksForPages));
+  if (asksForPages && response.status === 400 && refusesPages(response)) {
+    const retried = await postResponse(settings, baseUrl, withSearch(body, true, false));
+    // Only if that was the trouble: an error the old way too is something else.
+    if (retried.status === 200) pagesRefusedBy.add(model);
+    response = retried;
+  }
+
+  if (response.status !== 200) {
+    const errorBody = errorMessage(response) || `HTTP ${response.status}`;
+    throw new Error(`OpenAI API error (${response.status}): ${errorBody}`);
+  }
+
+  const data = response.json;
+
+  // Store response ID for chaining
+  state.previousResponseId = data.id || null;
+
+  return fromResponsesOutput(data);
+}
+
+/**
+ * The models that turned down the request for a search's result pages (one
+ * may not take the newer web_search tool where another does). Not asked
+ * again until Obsidian restarts.
+ */
+const pagesRefusedBy = new Set<string>();
+
+/** Whether a 400 is about the result pages request: the include option or the web_search tool. */
+function refusesPages(response: RequestUrlResponse): boolean {
+  let param = "";
+  try {
+    const p = response.json?.error?.param;
+    if (typeof p === "string") param = p;
+  } catch {
+    // Not JSON: judged by nothing, so not this.
+  }
+  return /include|web_search/i.test(`${errorMessage(response)} ${param}`);
+}
+
+/** The request with its web search tool: the newer one asking for result pages, or the older one. */
+function withSearch(
+  body: Record<string, unknown>,
+  search: boolean,
+  pages: boolean
+): Record<string, unknown> {
+  if (!search) return body;
+  const tools = [...((body.tools as Record<string, unknown>[]) ?? [])];
+  if (!pages) return { ...body, tools: [...tools, { type: "web_search_preview" }] };
+  return {
+    ...body,
+    tools: [...tools, { type: "web_search" }],
+    include: ["web_search_call.action.sources"],
+  };
+}
+
+/** The API's error message from a failed response, if it sent one. */
+function errorMessage(response: RequestUrlResponse): string {
+  try {
+    const message = response.json?.error?.message;
+    return typeof message === "string" ? message : "";
+  } catch {
+    return "";
+  }
+}
+
+async function postResponse(
+  settings: ChatSettings,
+  baseUrl: string,
+  body: Record<string, unknown>
+): Promise<RequestUrlResponse> {
   logApi(settings, "request", body);
-  let response;
+  let response: RequestUrlResponse;
   try {
     response = await requestUrl({
       url: `${baseUrl}/v1/responses`,
@@ -98,17 +170,7 @@ export async function sendOpenAIMessage(
   }
 
   if (settings.debugLog) logApi(settings, "response", loggable(response));
-  if (response.status !== 200) {
-    const errorBody = response.json?.error?.message || `HTTP ${response.status}`;
-    throw new Error(`OpenAI API error (${response.status}): ${errorBody}`);
-  }
-
-  const data = response.json;
-
-  // Store response ID for chaining
-  state.previousResponseId = data.id || null;
-
-  return fromResponsesOutput(data);
+  return response;
 }
 
 // ─── Input Building ─────────────────────────────────────────────────────────
@@ -225,8 +287,8 @@ function fromResponsesOutput(data: Record<string, unknown>): UnifiedResponse {
         }
       }
     } else if (item.type === "web_search_call") {
-      // The query is in `action` when the API reports it; its result pages only
-      // with `include`, which isn't asked for, so they show up as citations.
+      // The query is in `action`; its result pages in `sources`, sent only when
+      // the request asks for them (withSearch).
       // Opening a page or finding text in one isn't a search: the row says which.
       const action = (item.action ?? {}) as Record<string, unknown>;
       const listed = Array.isArray(action.sources) ? (action.sources as Array<Record<string, unknown>>) : [];
