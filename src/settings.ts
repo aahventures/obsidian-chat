@@ -305,6 +305,21 @@ export class ChatSettingTab extends PluginSettingTab {
         })
       );
 
+    // ─── Debug ────────────────────────────────────────────────────────
+    new Setting(containerEl)
+      .setName("Log API traffic")
+      .setDesc(
+        "Print every request and response to the developer console (Ctrl+Shift+I, or Cmd+Option+I on a Mac), " +
+          "to see exactly what the provider was sent and returned. Requests include your notes' text. " +
+          "Nothing is saved to disk."
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(s.debugLog).onChange(async (value) => {
+          s.debugLog = value;
+          await this.plugin.saveSettings();
+        })
+      );
+
     // ─── Max iterations ───────────────────────────────────────────────
     new Setting(containerEl)
       .setName("Max tool iterations")

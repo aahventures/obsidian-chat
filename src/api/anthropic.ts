@@ -10,6 +10,7 @@ import type {
 } from "../types";
 import { resolveModel, isWebUrl } from "../types";
 import { compactionThreshold, summariesAsText } from "./compaction";
+import { logApi, loggable } from "./debug";
 
 /** Shared with the Models API call in settings.ts. */
 export const ANTHROPIC_API_BASE = "https://api.anthropic.com/v1";
@@ -104,6 +105,7 @@ export async function sendAnthropicMessage(
     body.tools = apiTools;
   }
 
+  logApi(settings, "request", body);
   let response;
   try {
     response = await requestUrl({
@@ -123,6 +125,7 @@ export async function sendAnthropicMessage(
     throw e;
   }
 
+  if (settings.debugLog) logApi(settings, "response", loggable(response));
   if (response.status !== 200) {
     const errorText = typeof response.json?.error?.message === "string"
       ? response.json.error.message

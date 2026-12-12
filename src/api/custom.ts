@@ -9,6 +9,7 @@ import type {
 import { resolveModel } from "../types";
 import { splitCachedInput } from "./usage";
 import { summariesAsText } from "./compaction";
+import { logApi, loggable } from "./debug";
 
 /**
  * Sends a message to any OpenAI Chat Completions-compatible API (DeepSeek,
@@ -104,6 +105,7 @@ export async function sendCustomMessage(
     }));
   }
 
+  logApi(settings, "request", body);
   let response;
   try {
     response = await requestUrl({
@@ -125,6 +127,7 @@ export async function sendCustomMessage(
     throw new Error(`Request failed: ${err.message || String(e)}`);
   }
 
+  if (settings.debugLog) logApi(settings, "response", loggable(response));
   if (response.status !== 200) {
     const errorBody = response.json?.error?.message || `HTTP ${response.status}`;
     throw new Error(`API error (${response.status}): ${errorBody}`);
