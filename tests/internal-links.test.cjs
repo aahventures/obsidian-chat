@@ -11,7 +11,7 @@ const ts = require('typescript');
 const component = fs.readFileSync('src/ui/ChatContainer.svelte', 'utf8');
 const script = component.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile('ChatContainer.ts', script, ts.ScriptTarget.Latest, true);
-const names = new Set(['renderMarkdown', 'markdown', 'panePreference', 'handleLinkClick', 'openPath']);
+const names = new Set(['renderMarkdown', 'untrackLinks', 'markdown', 'panePreference', 'handleLinkClick', 'openPath']);
 const declarations = ast.statements.filter(node => ts.isFunctionDeclaration(node) && (names.has(node.name?.text) || node.name?.text === 'decodeLinkText'));
 assert.equal(declarations.filter(node => names.has(node.name.text)).length, names.size);
 const handlers = ts.transpile(declarations.map(node => node.getText(ast)).join('\n'), { target: ts.ScriptTarget.ES2022 });
@@ -41,7 +41,7 @@ function fixture({ activePath = 'folder/Source.md', files = ['folder/Source.md',
   };
   const ctx = vm.createContext({
     app, component: {},
-    MarkdownRenderer: { render: (...args) => rendered.push(args) },
+    MarkdownRenderer: { render: (...args) => { rendered.push(args); return Promise.resolve(); } },
     Notice: function(message) { notices.push(message); },
     Keymap: { isModEvent: event => event.metaKey || event.ctrlKey ? (event.altKey ? 'split' : true) : false }
   });
@@ -155,7 +155,7 @@ test('non-link and null click targets are harmless', () => {
 test('markdown action installs listeners once, updates, and removes on destroy', () => {
   const f = fixture();
   const listeners = new Map();
-  const node = { empty() {}, addEventListener: (type, fn) => listeners.set(type, fn), removeEventListener: (type, fn) => { assert.equal(listeners.get(type), fn); listeners.delete(type); } };
+  const node = { empty() {}, querySelectorAll: () => [], addEventListener: (type, fn) => listeners.set(type, fn), removeEventListener: (type, fn) => { assert.equal(listeners.get(type), fn); listeners.delete(type); } };
   const action = f.ctx.markdown(node, '[[Note]]');
   assert.deepEqual([...listeners.keys()], ['click', 'auxclick']);
   action.update('[[Other]]');

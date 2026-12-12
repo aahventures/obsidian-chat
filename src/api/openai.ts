@@ -6,8 +6,10 @@ import type {
   UnifiedResponse,
   ContentBlock,
   OpenAIConversationState,
+  WebSearch,
+  WebSource,
 } from "../types";
-import { resolveModel } from "../types";
+import { resolveModel, isWebUrl, withoutTracking } from "../types";
 import { splitCachedInput } from "./usage";
 import { summariesAsText } from "./compaction";
 
@@ -189,9 +191,20 @@ function buildCurrentTurnInput(
 
 // ─── Response Parsing ───────────────────────────────────────────────────────
 
+/** What a search action looked for: all its queries when it ran several, else its one. */
+function searchQueries(action: Record<string, unknown>): string {
+  const many = Array.isArray(action.queries)
+    ? action.queries.filter((q): q is string => typeof q === "string" && q.trim() !== "")
+    : [];
+  if (many.length > 0) return many.join(" · ");
+  return typeof action.query === "string" ? action.query : "";
+}
+
 function fromResponsesOutput(data: Record<string, unknown>): UnifiedResponse {
   const output = (data.output || []) as Array<Record<string, unknown>>;
   const content: ContentBlock[] = [];
+  const searches: WebSearch[] = [];
+  const sources = new Map<string, WebSource>();
   let hasToolCalls = false;
 
   for (const item of output) {
@@ -199,10 +212,46 @@ function fromResponsesOutput(data: Record<string, unknown>): UnifiedResponse {
       for (const part of item.content as Array<Record<string, unknown>>) {
         if (part.type === "output_text" && typeof part.text === "string") {
           content.push({ type: "text", text: part.text });
+          // The pages the text cites.
+          const annotations = Array.isArray(part.annotations)
+            ? (part.annotations as Array<Record<string, unknown>>)
+            : [];
+          for (const a of annotations) {
+            if (a.type !== "url_citation" || !isWebUrl(a.url)) continue;
+            const url = withoutTracking(a.url);
+            if (sources.has(url)) continue;
+            sources.set(url, { title: typeof a.title === "string" && a.title ? a.title : url, url });
+          }
         } else if (part.type === "refusal" && typeof part.refusal === "string") {
           content.push({ type: "text", text: part.refusal });
         }
       }
+    } else if (item.type === "web_search_call") {
+      // The query is in `action` when the API reports it; its result pages only
+      // with `include`, which isn't asked for, so they show up as citations.
+      // Opening a page or finding text in one isn't a search: the row says which.
+      const action = (item.action ?? {}) as Record<string, unknown>;
+      const listed = Array.isArray(action.sources) ? (action.sources as Array<Record<string, unknown>>) : [];
+      const page = isWebUrl(action.url) ? withoutTracking(action.url) : "";
+      const query =
+        action.type === "open_page" ? `Opened ${page || "a page"}`
+        : action.type === "find" ? `Looked for "${typeof action.pattern === "string" ? action.pattern : ""}" in ${page || "a page"}`
+        : searchQueries(action);
+      // Opening or searching a page: that page is what it looked at.
+      const results = listed
+        .filter((r): r is Record<string, unknown> & { url: string } => isWebUrl(r.url))
+        .map((r) => {
+          const url = withoutTracking(r.url);
+          return { title: typeof r.title === "string" && r.title ? r.title : url, url };
+        });
+      if (results.length === 0 && page && (action.type === "open_page" || action.type === "find")) {
+        results.push({ title: page, url: page });
+      }
+      searches.push({
+        query,
+        results,
+        ...(item.status === "failed" ? { error: "failed" } : {}),
+      });
     } else if (item.type === "function_call") {
       hasToolCalls = true;
       let input: Record<string, unknown> = {};
@@ -230,6 +279,8 @@ function fromResponsesOutput(data: Record<string, unknown>): UnifiedResponse {
     | undefined;
   return {
     content,
+    searches,
+    sources: [...sources.values()],
     stopReason,
     model: typeof data.model === "string" ? data.model : undefined,
     usage: usage
