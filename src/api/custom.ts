@@ -9,6 +9,29 @@ import type {
 import { resolveModel } from "../types";
 import { splitCachedInput } from "./usage";
 import { summariesAsText } from "./compaction";
+import { dataUrl, missingAttachmentText, type LoadedAttachment } from "../attachments";
+
+/**
+ * Servers and models that turned images down this session. Whether a model
+ * behind a custom endpoint has vision can't be known ahead, so images are sent
+ * until one is refused; after that the chat goes on with notes in their place
+ * rather than failing on every request.
+ */
+const noImages = new Set<string>();
+
+/**
+ * A message's images as Chat Completions parts. PDFs have no common format
+ * across these servers, so a note stands in for each, as for a file that's gone
+ * or an image this model refused.
+ */
+function fileParts(attachments: LoadedAttachment[] | undefined, images: boolean): Record<string, unknown>[] {
+  return (attachments ?? []).filter((a) => a.kind !== "text").map((a) => {
+    if (!a.data) return { type: "text", text: missingAttachmentText(a) };
+    if (a.kind === "pdf") return { type: "text", text: `[The PDF "${a.name}" is attached, but this provider can't read PDFs.]` };
+    if (!images) return { type: "text", text: `[The image "${a.name}" is attached, but this model doesn't take images.]` };
+    return { type: "image_url", image_url: { url: dataUrl(a) } };
+  });
+}
 
 /**
  * Sends a message to any OpenAI Chat Completions-compatible API (DeepSeek,
@@ -25,7 +48,31 @@ export async function sendCustomMessage(
 ): Promise<UnifiedResponse> {
   const baseUrl = (settings.baseUrl || "https://api.deepseek.com").replace(/\/+$/, "");
   const model = resolveModel(settings);
+  const target = `${baseUrl}|${model}`;
+  const hasImages = messages.some(
+    (m) =>
+      m.attachments?.some((a) => a.kind === "image") ||
+      (Array.isArray(m.content) && m.content.some((b) => b.attachments?.some((a) => a.kind === "image")))
+  );
+  const images = hasImages && !noImages.has(target);
 
+  try {
+    return await send(settings, baseUrl, model, buildMessages(messages, systemPrompt, images), tools);
+  } catch (e) {
+    // A request refused (not rate-limited) with images in it: most likely a model
+    // without vision. Once more without them: if that works, the chat carries on.
+    if (!images || !/\(4(?!29)\d\d\)/.test(e instanceof Error ? e.message : "")) throw e;
+    const response = await send(settings, baseUrl, model, buildMessages(messages, systemPrompt, false), tools);
+    noImages.add(target);
+    return response;
+  }
+}
+
+function buildMessages(
+  messages: UnifiedMessage[],
+  systemPrompt: string,
+  images: boolean
+): Record<string, unknown>[] {
   const apiMessages: Record<string, unknown>[] = [];
 
   // System prompt as the first message
@@ -37,11 +84,16 @@ export async function sendCustomMessage(
   // summary from earlier in the chat goes as text.
   for (const msg of summariesAsText(messages)) {
     if (typeof msg.content === "string") {
-      apiMessages.push({ role: msg.role, content: msg.content });
+      const files = msg.role === "user" ? fileParts(msg.attachments, images) : [];
+      apiMessages.push({
+        role: msg.role,
+        content: files.length > 0 ? [{ type: "text", text: msg.content }, ...files] : msg.content,
+      });
     } else {
       // Content blocks: tool_use (assistant) and tool_result (user)
       const textParts: string[] = [];
       const toolCalls: Record<string, unknown>[] = [];
+      const toolFiles: Record<string, unknown>[] = [];
 
       for (const block of msg.content) {
         if (block.type === "text" && block.text) {
@@ -61,7 +113,15 @@ export async function sendCustomMessage(
             tool_call_id: block.tool_use_id,
             content: block.content || "",
           });
+          toolFiles.push(...fileParts(block.attachments, images));
         }
+      }
+      // A tool message carries text only, so files a tool read follow in a user message.
+      if (toolFiles.length > 0) {
+        apiMessages.push({
+          role: "user",
+          content: [{ type: "text", text: "[The files the tool results above read.]" }, ...toolFiles],
+        });
       }
 
       if (msg.role === "assistant") {
@@ -85,7 +145,16 @@ export async function sendCustomMessage(
       }
     }
   }
+  return apiMessages;
+}
 
+async function send(
+  settings: ChatSettings,
+  baseUrl: string,
+  model: string,
+  apiMessages: Record<string, unknown>[],
+  tools: UnifiedToolDef[]
+): Promise<UnifiedResponse> {
   const body: Record<string, unknown> = {
     model,
     messages: apiMessages,

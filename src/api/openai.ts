@@ -10,6 +10,7 @@ import type {
 import { resolveModel } from "../types";
 import { splitCachedInput } from "./usage";
 import { summariesAsText } from "./compaction";
+import { dataUrl, missingAttachmentText, type LoadedAttachment } from "../attachments";
 
 const DEFAULT_OPENAI_URL = "https://api.openai.com";
 
@@ -108,6 +109,27 @@ export async function sendOpenAIMessage(
 
 // ─── Input Building ─────────────────────────────────────────────────────────
 
+/** An image or PDF as a Responses API input part, or a note in its place. */
+function attachmentPart(a: LoadedAttachment): Record<string, unknown> {
+  if (!a.data) return { type: "input_text", text: missingAttachmentText(a) };
+  if (a.kind === "pdf") return { type: "input_file", filename: a.name, file_data: dataUrl(a) };
+  return { type: "input_image", image_url: dataUrl(a), detail: "auto" };
+}
+
+function fileParts(attachments: LoadedAttachment[] | undefined): Record<string, unknown>[] {
+  return (attachments ?? []).filter((a) => a.kind !== "text").map(attachmentPart);
+}
+
+/** The user's message, with any images or PDFs attached to it. */
+function userMessageItem(text: string, attachments: LoadedAttachment[] | undefined): Record<string, unknown> {
+  const files = fileParts(attachments);
+  return {
+    type: "message",
+    role: "user",
+    content: files.length > 0 ? [{ type: "input_text", text }, ...files] : text,
+  };
+}
+
 /**
  * Builds input items for the current turn only.
  * When using previous_response_id, we only need to send:
@@ -131,6 +153,10 @@ function buildCurrentTurnInput(
       // reading only string content would drop every reply. Tool calls and
       // results are left out rather than translated; the text around them
       // carries the conversation.
+      if (typeof msg.content === "string" && msg.role === "user") {
+        items.push(userMessageItem(msg.content, msg.attachments));
+        continue;
+      }
       const text =
         typeof msg.content === "string"
           ? msg.content
@@ -150,11 +176,7 @@ function buildCurrentTurnInput(
   if (!lastMsg) return items;
 
   if (typeof lastMsg.content === "string") {
-    items.push({
-      type: "message",
-      role: "user",
-      content: lastMsg.content,
-    });
+    items.push(userMessageItem(lastMsg.content, lastMsg.attachments));
     return items;
   }
 
@@ -166,6 +188,16 @@ function buildCurrentTurnInput(
         type: "function_call_output",
         call_id: tr.tool_use_id,
         output: tr.content || "",
+      });
+    }
+    // Images and PDFs a tool read follow its output as a user message, which
+    // every model with vision takes, where a file inside the output may not be.
+    const files = toolResults.flatMap((tr) => fileParts(tr.attachments));
+    if (files.length > 0) {
+      items.push({
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "[The files the tool results above read.]" }, ...files],
       });
     }
     return items;

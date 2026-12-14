@@ -1,6 +1,7 @@
 import { App, TFile, normalizePath } from "obsidian";
 import type { ToolResult } from "../types";
 import { TOOL_DEFINITIONS } from "./registry";
+import { MAX_PDF_BYTES, formatBytes, vaultAttachment } from "../attachments";
 import { findSkill, listSkill, readSkillBody, readSkillFile, relPath, sameKey, scanSkills, type Skill, type SkippedSkill } from "../skills/store";
 
 type AskUserCallback = (question: string) => Promise<string>;
@@ -142,6 +143,30 @@ function findFrontmatterEnd(content: string): number {
   return secondDash + 3;
 }
 
+/**
+ * A vault image or PDF, handed to the model to look at: the result says what
+ * it is, and the file goes with it (read for each request, see attachments.ts).
+ * Null for any other file, which is read as text.
+ */
+function viewFile(file: TFile): ToolResult | null {
+  const attachment = vaultAttachment(file);
+  if (!attachment) return null;
+  if (attachment.kind === "pdf" && file.stat.size > MAX_PDF_BYTES) {
+    return {
+      result: `${file.path} is a ${formatBytes(file.stat.size)} PDF, too large to read (the limit is ${formatBytes(MAX_PDF_BYTES)}).`,
+      isError: true,
+      path: file.path,
+    };
+  }
+  const what = attachment.kind === "pdf" ? "PDF" : "image";
+  return {
+    result: `${file.path} (${what}, ${formatBytes(file.stat.size)}) is attached to this result for you to look at.`,
+    isError: false,
+    path: file.path,
+    attachments: [attachment],
+  };
+}
+
 // ─── Tool Implementations ───────────────────────────────────────────────────
 
 async function readDocument(
@@ -152,6 +177,10 @@ async function readDocument(
   if (!file) {
     return { result: input.path ? `File not found: ${input.path}` : "No active document open.", isError: true };
   }
+
+  // A [[link]] to an image or PDF reaches here as well as read_file.
+  const viewed = viewFile(file);
+  if (viewed) return viewed;
 
   // cachedRead() is faster for display-only reads
   const content = await app.vault.cachedRead(file);
@@ -305,6 +334,9 @@ async function readFile(
   if (!file) {
     return { result: `File not found: ${path}`, isError: true };
   }
+
+  const viewed = viewFile(file);
+  if (viewed) return viewed;
 
   const content = await app.vault.cachedRead(file);
   return { result: content, isError: false, path: file.path };

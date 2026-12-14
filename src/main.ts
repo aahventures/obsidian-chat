@@ -16,6 +16,7 @@ import { ObsidianChatView, VIEW_TYPE_CHAT } from "./ui/chat-view";
 import { SessionStore, fromForkSessionsFile } from "./sessions";
 import { SessionSwitcherModal } from "./ui/session-switcher";
 import { RenameChatModal } from "./ui/rename-modal";
+import { cleanAttachments } from "./attachments";
 
 const STATE_PATH = ".obsidian/plugins/obsidian-chat/chat-state.json";
 /** Written by a fork of this plugin that had sessions first; imported once. */
@@ -570,6 +571,14 @@ export default class ChatPlugin extends Plugin {
   private async loadChatHistory(): Promise<void> {
     try {
       const state = await this.readJson(STATE_PATH);
+      // Files attached to chats that are gone, here or on another device. Once
+      // the vault is ready, as it isn't urgent; the file as read names every
+      // device's chats.
+      this.app.workspace.onLayoutReady(() => {
+        cleanAttachments(this.app, state).catch((e) =>
+          console.warn("Obsidian Chat: couldn't clean up attachments", e)
+        );
+      });
       // Coming from the fork that had sessions first: import its file, unless
       // chat-state.json is already in the multi-session shape (then that's the
       // newer one). Its file is left in place so going back loses nothing.

@@ -61,11 +61,37 @@ export interface ContentBlock {
   tool_use_id?: string;
   content?: string;
   is_error?: boolean;
+  /** On a tool_result: vault images or PDFs the tool read, for the model to see. */
+  attachments?: Attachment[];
 }
 
 export interface UnifiedMessage {
   role: "user" | "assistant";
   content: string | ContentBlock[];
+  /**
+   * On the user's own message: the images and PDFs attached to it. Text files
+   * aren't here: their contents are in `content`.
+   */
+  attachments?: Attachment[];
+}
+
+/**
+ * A file sent with a message or a tool result, by reference: the bytes are read
+ * for each request (see attachments.ts), so a saved chat stays small.
+ */
+export interface Attachment {
+  kind: "image" | "pdf" | "text";
+  /** The file's name, as shown. */
+  name: string;
+  mediaType: string;
+  size: number;
+  /**
+   * Where the file is. "chat": a file in the plugin's attachments folder, by
+   * name (the folder's own path differs between devices). "vault": a vault
+   * path. None for a text file, whose contents went into the message.
+   */
+  store?: "chat" | "vault";
+  path?: string;
 }
 
 // ─── Tool Definitions ───────────────────────────────────────────────────────
@@ -133,6 +159,8 @@ export interface ToolResult {
   path?: string;
   /** The link's text, when the file name alone wouldn't say what was used (a skill's SKILL.md). */
   label?: string;
+  /** Vault images or PDFs the tool read, sent for the model to see. */
+  attachments?: Attachment[];
   /** Optional before/after snapshot for rendering an edit diff in the UI. */
   diff?: {
     path: string;
@@ -207,6 +235,8 @@ export interface ChatHistoryEntry {
    * they ran, so its chips show what ran then, whatever the skills are now.
    */
   skills?: NamedSkill[];
+  /** On a "user" entry: the files attached to it (a text file by name only). */
+  attachments?: Attachment[];
   /** The tool_use id, matching a result back to its call. */
   toolId?: string;
   toolName?: string;

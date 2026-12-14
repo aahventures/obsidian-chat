@@ -2,7 +2,8 @@
   import { tick } from "svelte";
   import type { App, Component as ObsidianComponent, TFile } from "obsidian";
   import { Keymap, MarkdownRenderer, Menu, Notice, Platform, displayTooltip, parseLinktext, prepareFuzzySearch, setIcon, setTooltip } from "obsidian";
-  import type { NamedSkill, ToolResult, SelectionScope, ContextUsage } from "../types";
+  import type { Attachment, NamedSkill, ToolResult, SelectionScope, ContextUsage } from "../types";
+  import { MAX_ATTACHMENTS, attachmentUrl, formatBytes, readPending, type PendingAttachment } from "../attachments";
   import type { ContextBudget } from "../api/compaction";
   import { lineDiff } from "../util/diff";
   import { commandAtEnd, isCommandName, sameKey, skillMentions } from "../skills/store";
@@ -18,6 +19,8 @@
     selection?: SelectionScope;
     /** On a user message: the skills it named that ran, shown as chips. */
     skills?: NamedSkill[];
+    /** On a user message: the files attached to it. */
+    attachments?: Attachment[];
   }
 
   interface Props {
@@ -25,7 +28,8 @@
     component: ObsidianComponent;
     provider: string;
     model: string;
-    onSend: (text: string, selection: SelectionScope | null) => void;
+    /** `attachments`: files picked, pasted or dropped, not yet saved anywhere. */
+    onSend: (text: string, selection: SelectionScope | null, attachments: PendingAttachment[]) => void;
     onClear: () => void;
     onStop: () => void;
     onNewSession: () => void;
@@ -77,6 +81,12 @@
 
   // Selection scope (shown as a pill above input)
   let selection = $state<SelectionScope | null>(null);
+
+  // Files to send with the next message, shown as chips above the input.
+  let pending = $state<PendingAttachment[]>([]);
+  let fileInputEl: HTMLInputElement | undefined = $state();
+  /** Files are being dragged over the chat. */
+  let dragging = $state(false);
 
   // Context meter: the latest request's size, against where that model's chat
   // compacts, or else the model's limit when known.
@@ -135,8 +145,13 @@
 
   // ─── Public API (called from chat-view.ts / chat-modal.ts) ────────────
 
-  export function addUserMessage(text: string, selection?: SelectionScope, skills?: NamedSkill[]): void {
-    messages.push({ id: nextId++, type: "user", text, selection, skills });
+  export function addUserMessage(
+    text: string,
+    selection?: SelectionScope,
+    skills?: NamedSkill[],
+    attachments?: Attachment[]
+  ): void {
+    messages.push({ id: nextId++, type: "user", text, selection, skills, attachments });
   }
 
   /** The skills your last message ran, once the turn has read them: its chips. */
@@ -230,6 +245,8 @@
    */
   export function clearInput(): void {
     inputText = "";
+    for (const p of pending) if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+    pending = [];
     // An open menu is part of the draft too.
     closeMenus();
     resetHeight();
@@ -327,7 +344,8 @@
     // drop the mobile keyboard), so sending is blocked here instead.
     if (!inputEnabled) return;
     const text = inputText.trim();
-    if (!text) return;
+    // A message can be files alone; an answer can't carry files, so it needs text.
+    if (!text && (awaitingAnswer || pending.length === 0)) return;
 
     inputText = "";
     closeMenus();
@@ -335,17 +353,98 @@
     // Restore keyboard-button focus on this explicit send, before the reply runs.
     textareaEl?.focus();
 
-    // An answer is a tool result, not a turn, so it can't carry the selection:
-    // leave the pill up for the next message instead of consuming it.
+    // An answer is a tool result, not a turn, so it can't carry the selection
+    // or files: leave them up for the next message instead of consuming them.
     if (awaitingAnswer) {
-      onSend(text, null);
+      onSend(text, null, []);
       return;
     }
 
-    // Pass current selection and consume it (one-shot per send)
+    // Pass current selection and files and consume them (one-shot per send)
     const currentSelection = selection;
     selection = null;
-    onSend(text, currentSelection);
+    const files = pending;
+    pending = [];
+    // The sent message shows the saved file, not the preview.
+    for (const f of files) if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
+    onSend(text, currentSelection, files);
+  }
+
+  // ─── Attachments ──────────────────────────────────────────────────────
+  // Files come from the paperclip (the system picker: on a phone, photos, the
+  // camera or Files), a paste, or a drop. They're read now, so a file that
+  // can't be sent says so at once, and saved only when the message is sent.
+
+  async function addFiles(files: Iterable<File>): Promise<void> {
+    for (const file of files) {
+      if (pending.length >= MAX_ATTACHMENTS) {
+        new Notice(`Up to ${MAX_ATTACHMENTS} files can go with one message.`);
+        return;
+      }
+      try {
+        pending.push(await readPending(file));
+      } catch (e) {
+        new Notice(e instanceof Error ? e.message : String(e));
+      }
+    }
+  }
+
+  function removePending(id: string): void {
+    const p = pending.find((x) => x.id === id);
+    if (p?.previewUrl) URL.revokeObjectURL(p.previewUrl);
+    pending = pending.filter((x) => x.id !== id);
+    textareaEl?.focus();
+  }
+
+  function handleFilePicked(e: Event): void {
+    const input = e.currentTarget as HTMLInputElement;
+    const files = [...(input.files ?? [])];
+    // So picking the same file again still fires.
+    input.value = "";
+    void addFiles(files);
+  }
+
+  function handlePaste(e: ClipboardEvent): void {
+    const files = [...(e.clipboardData?.files ?? [])];
+    // Text pastes as always; only a paste with files (a screenshot, a copied image) is taken.
+    if (files.length === 0) return;
+    e.preventDefault();
+    void addFiles(files);
+  }
+
+  const hasFiles = (e: DragEvent) => !!e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+
+  function handleDragOver(e: DragEvent): void {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    dragging = true;
+  }
+
+  function handleDragLeave(e: DragEvent): void {
+    // Leaving for a child of the chat isn't leaving it.
+    const to = e.relatedTarget as Node | null;
+    if (!to || !(e.currentTarget as HTMLElement).contains(to)) dragging = false;
+  }
+
+  function handleDrop(e: DragEvent): void {
+    dragging = false;
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    void addFiles([...(e.dataTransfer?.files ?? [])]);
+  }
+
+  /** A sent image: a vault file opens; one attached in the chat grows to the pane's width. */
+  function openAttachment(a: Attachment, e: MouseEvent): void {
+    if (a.store === "vault" && a.path) {
+      openPath(a.path, e);
+      return;
+    }
+    (e.currentTarget as HTMLElement).toggleClass("ochat-attachment-expanded", !(e.currentTarget as HTMLElement).hasClass("ochat-attachment-expanded"));
+  }
+
+  function attachmentTitle(a: { name: string; size: number }): string {
+    return `${a.name} · ${formatBytes(a.size)}`;
   }
 
   // ─── [[ file links ────────────────────────────────────────────────────
@@ -892,7 +991,14 @@
   }
 </script>
 
-<div class="ochat-container">
+<div
+  class="ochat-container"
+  class:ochat-dragging={dragging}
+  role="presentation"
+  ondragover={handleDragOver}
+  ondragleave={handleDragLeave}
+  ondrop={handleDrop}
+>
   <!-- Header -->
   <div class="ochat-header">
     <div class="ochat-header-left">
@@ -967,9 +1073,34 @@
             <div class="ochat-msg-selection-full">{msg.selection.text}</div>
           </details>
         {/if}
-        <div class="ochat-msg ochat-user-msg">
-          <div class="ochat-msg-content" use:userText={{ text: msg.text ?? "", skills: msg.skills ?? [] }}></div>
-        </div>
+        {#if msg.attachments?.length}
+          <!-- Images as thumbnails, other files by name -->
+          <div class="ochat-msg-attachments">
+            {#each msg.attachments as a}
+              {@const url = a.kind === "image" ? attachmentUrl(app, a) : null}
+              {#if url}
+                <button class="ochat-attachment-image" use:tooltip={attachmentTitle(a)} onclick={(e) => openAttachment(a, e)}>
+                  <img
+                    src={url}
+                    alt={a.name}
+                    onerror={(e) => (e.currentTarget as HTMLElement).parentElement?.addClass("ochat-attachment-missing")}
+                  />
+                  <span class="ochat-attachment-gone">{a.name} (no longer available)</span>
+                </button>
+              {:else}
+                <span class="ochat-attachment-chip" use:tooltip={attachmentTitle(a)}>
+                  <span class="ochat-attachment-icon" use:icon={a.kind === "pdf" ? "file-text" : a.kind === "image" ? "image-off" : "file-code"}></span>
+                  <span class="ochat-attachment-name">{a.name}</span>
+                </span>
+              {/if}
+            {/each}
+          </div>
+        {/if}
+        {#if msg.text || !msg.attachments?.length}
+          <div class="ochat-msg ochat-user-msg">
+            <div class="ochat-msg-content" use:userText={{ text: msg.text ?? "", skills: msg.skills ?? [] }}></div>
+          </div>
+        {/if}
 
       {:else if msg.type === "assistant"}
         <div class="ochat-msg ochat-assistant-msg">
@@ -1105,8 +1236,45 @@
     </div>
   {/if}
 
+  <!-- Files to send with the next message -->
+  {#if pending.length > 0}
+    <div class="ochat-pending" class:ochat-selection-held={awaitingAnswer}>
+      {#if awaitingAnswer}
+        <div class="ochat-pending-note">Not sent with your answer · kept for your next message</div>
+      {/if}
+      {#each pending as p (p.id)}
+        <div class="ochat-pending-item" use:tooltip={attachmentTitle(p)}>
+          {#if p.previewUrl}
+            <img class="ochat-pending-thumb" src={p.previewUrl} alt={p.name} />
+          {:else}
+            <span class="ochat-pending-icon" use:icon={p.kind === "pdf" ? "file-text" : "file-code"}></span>
+          {/if}
+          <span class="ochat-pending-name">{p.name}</span>
+          <button
+            class="ochat-pending-remove"
+            onmousedown={keepFocus}
+            onclick={() => removePending(p.id)}
+            aria-label="Remove {p.name}"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+          </button>
+        </div>
+      {/each}
+    </div>
+  {/if}
+
   <!-- Input bar -->
   <div class="ochat-input-bar">
+    <button
+      class="ochat-attach-btn"
+      onmousedown={keepFocus}
+      onclick={() => fileInputEl?.click()}
+      aria-label="Attach files"
+      use:tooltip={"Attach images, PDFs or text files"}
+      use:icon={"paperclip"}
+    ></button>
+    <!-- No accept filter: on a phone that keeps the photos, camera and Files choices. -->
+    <input class="ochat-file-input" type="file" multiple bind:this={fileInputEl} onchange={handleFilePicked} />
     <textarea
       class="ochat-input"
       bind:this={textareaEl}
@@ -1116,6 +1284,7 @@
       rows="1"
       onkeydown={handleKeydown}
       oninput={handleInput}
+      onpaste={handlePaste}
       onkeyup={() => updateMenus(false)}
       onclick={() => updateMenus(false)}
       onblur={() => {
@@ -1305,6 +1474,179 @@
     background: var(--interactive-accent);
     color: var(--text-on-accent);
     border-bottom-right-radius: var(--radius-s);
+  }
+
+  /* ─── Attachments ───────────────────────────────────────────────────── */
+  .ochat-dragging {
+    outline: 2px dashed var(--interactive-accent);
+    outline-offset: -4px;
+  }
+
+  .ochat-msg-attachments {
+    align-self: flex-end;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+    max-width: 90%;
+    margin-bottom: -4px;
+  }
+
+  .ochat-attachment-image {
+    padding: 0;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--radius-m);
+    overflow: hidden;
+    background: var(--background-secondary);
+    box-shadow: none;
+    cursor: zoom-in;
+    height: auto;
+    width: auto;
+    max-width: 100%;
+  }
+
+  .ochat-attachment-image img {
+    display: block;
+    max-width: 160px;
+    max-height: 160px;
+    object-fit: cover;
+  }
+
+  :global(.ochat-attachment-image.ochat-attachment-expanded) {
+    cursor: zoom-out;
+  }
+
+  :global(.ochat-attachment-image.ochat-attachment-expanded) img {
+    max-width: 100%;
+    max-height: none;
+  }
+
+  .ochat-attachment-gone {
+    display: none;
+    padding: 6px 10px;
+    font-size: var(--font-ui-smaller);
+    color: var(--text-muted);
+  }
+
+  :global(.ochat-attachment-missing) img {
+    display: none;
+  }
+
+  :global(.ochat-attachment-missing) .ochat-attachment-gone {
+    display: block;
+  }
+
+  .ochat-attachment-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    padding: 4px 10px;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--radius-m);
+    background: var(--background-secondary);
+    font-size: var(--font-ui-smaller);
+    color: var(--text-muted);
+  }
+
+  .ochat-attachment-icon,
+  .ochat-pending-icon {
+    display: inline-flex;
+    flex-shrink: 0;
+    --icon-size: 14px;
+  }
+
+  .ochat-attachment-name,
+  .ochat-pending-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ochat-pending {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 12px 0;
+    flex-shrink: 0;
+  }
+
+  .ochat-pending-note {
+    flex-basis: 100%;
+    font-size: var(--font-ui-smaller);
+    color: var(--text-warning);
+  }
+
+  .ochat-pending-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 220px;
+    padding: 3px 4px 3px 3px;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--radius-m);
+    background: var(--background-secondary);
+    font-size: var(--font-ui-smaller);
+  }
+
+  .ochat-pending-icon {
+    padding-left: 4px;
+    color: var(--text-muted);
+  }
+
+  .ochat-pending-thumb {
+    width: 32px;
+    height: 32px;
+    object-fit: cover;
+    border-radius: var(--radius-s);
+    flex-shrink: 0;
+  }
+
+  .ochat-pending-remove {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    box-shadow: none;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .ochat-pending-remove:hover {
+    background: var(--background-modifier-hover);
+    color: var(--text-normal);
+  }
+
+  .ochat-attach-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    margin-bottom: 1px;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    box-shadow: none;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .ochat-attach-btn:hover {
+    background: var(--background-modifier-hover);
+    color: var(--text-normal);
+  }
+
+  .ochat-file-input {
+    display: none;
   }
 
   .ochat-msg-selection {
@@ -1845,7 +2187,8 @@
       border-radius: 22px;
     }
 
-    .ochat-send-btn {
+    .ochat-send-btn,
+    .ochat-attach-btn {
       width: 36px;
       height: 36px;
       min-width: 36px;
