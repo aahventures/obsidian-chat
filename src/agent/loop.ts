@@ -11,6 +11,7 @@ import type {
   ReplySources,
   Cite,
   UnifiedResponse,
+  Attachment,
 } from "../types";
 import { resolveModel } from "../types";
 import { sendMessage } from "../api/client";
@@ -22,6 +23,7 @@ import { buildContext } from "./context";
 import { buildSystemPrompt, buildContextMessage } from "./system-prompt";
 import { scanSkills, skillsNamed, skillsFolderPath, type Skill, type SkippedSkill } from "../skills/store";
 import { uniqueId } from "../util/id";
+import { withAttachmentData } from "../attachments";
 
 const MAX_CONVERSATION_LENGTH = 50;
 const KEEP_RECENT = 40;
@@ -121,6 +123,18 @@ export function citedReply(
     cites.push({ at: end, source: c.source, ...(c.quote ? { quote: c.quote } : {}) });
   }
   return { text, cited: { sources, cites } };
+}
+
+/** A text file attached to a message, as the message carries it. */
+function attachedText(name: string, text: string): string {
+  // A fence longer than any run of backticks in the file, so it can't close early.
+  const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return `[The user attached the file "${name}":]\n${fence}\n${text}\n${fence}`;
+}
+
+function describeAttachment(a: Attachment): string {
+  return `${a.name} (${a.kind === "pdf" ? "PDF" : a.kind})`;
 }
 
 /**
@@ -240,6 +254,10 @@ export class AgentLoop {
         parts.push(``);
         parts.push(msg.content);
         parts.push(``);
+        if (msg.attachments?.length) {
+          parts.push(`_Attached: ${msg.attachments.map(describeAttachment).join(", ")}_`);
+          parts.push(``);
+        }
       } else {
         // Content blocks
         for (const block of msg.content) {
@@ -267,6 +285,10 @@ export class AgentLoop {
             parts.push(block.content || "(empty)");
             parts.push("```");
             parts.push(``);
+            if (block.attachments?.length) {
+              parts.push(`_Sent to the model: ${block.attachments.map(describeAttachment).join(", ")}_`);
+              parts.push(``);
+            }
           }
         }
       }
@@ -279,7 +301,9 @@ export class AgentLoop {
   async run(
     userMessage: string,
     callbacks: AgentCallbacks,
-    selection?: SelectionScope | null
+    selection?: SelectionScope | null,
+    /** Files attached to the message; a text file's contents in `text`. */
+    attachments: Array<Attachment & { text?: string }> = []
   ): Promise<void> {
     const generation = ++this.generation;
     const stopped = () => generation !== this.generation;
@@ -301,11 +325,21 @@ export class AgentLoop {
       );
     }
 
+    // Text files go into the message as text, which every provider reads.
+    for (const a of attachments) {
+      if (a.kind === "text") parts.push(attachedText(a.name, a.text ?? ""));
+    }
+    // Images and PDFs go by reference; each request reads them.
+    const files = attachments
+      .filter((a) => a.kind !== "text")
+      .map(({ text: _text, ...a }) => a);
+
     // Recorded before any await, so a turn stopped early still keeps the
     // user's message. The user's text always comes last, as typed: ChatSession
     // matches turns by it.
     const build = (...extra: string[]) => [...parts, ...extra, userMessage].join("\n\n");
     const turn: UnifiedMessage = { role: "user", content: build() };
+    if (files.length > 0) turn.attachments = files;
     this.messages.push(turn);
 
     // Prune if conversation is too long
@@ -368,9 +402,12 @@ export class AgentLoop {
       const sent = { ...this.settings };
       let response;
       try {
+        // A copy with the attached files' bytes: the history keeps references.
+        const messages = await withAttachmentData(this.app, this.messages);
+        if (stopped()) return;
         response = await sendMessage(
           sent,
-          this.messages,
+          messages,
           TOOL_DEFINITIONS,
           systemPrompt,
           this.openaiState
@@ -486,6 +523,7 @@ export class AgentLoop {
           tool_use_id: tc.id,
           content: result.result,
           is_error: result.isError,
+          ...(result.attachments?.length ? { attachments: result.attachments } : {}),
         });
       }
 

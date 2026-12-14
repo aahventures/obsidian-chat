@@ -1,5 +1,6 @@
 import { App } from "obsidian";
 import type {
+  Attachment,
   AgentCallbacks,
   ChatSettings,
   ContextUsage,
@@ -119,8 +120,9 @@ export class ChatSession {
     let first = -1;
     for (let i = this.chatHistory.length - 1; i >= 0 && t >= 0; i--) {
       const entry = this.chatHistory[i];
-      if (entry.type !== "user" || !entry.text) continue;
-      if (turns[t].endsWith(`\n\n${entry.text}`)) {
+      // A message can be only attachments, with no text of its own.
+      if (entry.type !== "user" || (!entry.text && !entry.attachments?.length)) continue;
+      if (turns[t].endsWith(`\n\n${entry.text ?? ""}`)) {
         first = i;
         t--;
       }
@@ -209,7 +211,9 @@ export class SessionStore {
   async run(
     id: string,
     text: string,
-    selection: SelectionScope | null
+    selection: SelectionScope | null,
+    /** Files attached to the message; a text file's contents in `text`. */
+    attachments: Array<Attachment & { text?: string }> = []
   ): Promise<"started" | "answered" | "busy" | "unknown"> {
     const session = this.get(id);
     if (!session) return "unknown";
@@ -223,14 +227,19 @@ export class SessionStore {
     const turn = ++session.turn;
     session.running = true;
     this.emit(session, { kind: "running", running: true });
-    this.append(session, selection ? { type: "user", text, selection } : { type: "user", text });
+    const entry: ChatHistoryEntry = { type: "user", text };
+    if (selection) entry.selection = selection;
+    // What was attached, to show with the message; a text file by name, as its
+    // contents are in what the model was sent.
+    if (attachments.length > 0) entry.attachments = attachments.map(({ text: _text, ...a }) => a);
+    this.append(session, entry);
 
     const title = session.title;
-    session.maybeTitleFrom(text);
+    session.maybeTitleFrom(text || attachments[0]?.name || "");
     if (session.title !== title) this.emit(session, { kind: "title" });
 
     try {
-      await session.agent.run(text, this.callbacks(session), selection);
+      await session.agent.run(text, this.callbacks(session), selection, attachments);
     } catch (e) {
       if (turn === session.turn) {
         const message = e instanceof Error ? e.message : String(e);

@@ -53,10 +53,10 @@ function fixture({ immediate = false } = {}) {
 
   const context = vm.createContext({
     inputText: '', inputEnabled: true, placeholder: 'Ask anything...', selection: null,
-    awaitingAnswer: false, mention: null, command: null, menuOpen: false, dismissedStart: -1, commandDismissedAt: -1,
+    awaitingAnswer: false, pending: [], mention: null, command: null, menuOpen: false, dismissedStart: -1, commandDismissedAt: -1,
     fileLinkMenuEnabled: () => true,
     textareaEl: { style: {}, focus() { active = 'textarea'; focusCalls++; } },
-    onSend: (text, selection) => { sent.push({ text, selection }); pending = view.handleUserMessage(text, selection); },
+    onSend: (text, selection, files) => { sent.push({ text, selection, files }); pending = view.handleUserMessage(text, selection, files); },
   });
   vm.runInContext(handlers, context);
 
@@ -70,6 +70,7 @@ function fixture({ immediate = false } = {}) {
     '../settings': { getModelDisplayName: () => '' },
     '../api/context-window': { onContextWindowsChange: () => noop },
     '../api/compaction': { contextBudget: () => 0 },
+    '../attachments': {},
   });
   const view = new ObsidianChatView({}, { sessions: store, settings: {}, discardIfAbandoned() {} });
   view.chatContainer = {

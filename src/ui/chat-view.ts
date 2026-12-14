@@ -9,6 +9,7 @@ import { resolveModel } from "../types";
 import { getModelDisplayName } from "../settings";
 import { onContextWindowsChange } from "../api/context-window";
 import { contextBudget } from "../api/compaction";
+import { savePending, type PendingAttachment } from "../attachments";
 
 export const VIEW_TYPE_CHAT = "ochat-view";
 
@@ -90,8 +91,8 @@ export class ObsidianChatView extends ItemView {
         component: this,
         provider: this.plugin.settings.provider,
         model: getModelDisplayName(this.plugin.settings.provider, resolveModel(this.plugin.settings)),
-        onSend: (text: string, selection: SelectionScope | null) =>
-          this.handleUserMessage(text, selection),
+        onSend: (text: string, selection: SelectionScope | null, attachments: PendingAttachment[]) =>
+          this.handleUserMessage(text, selection, attachments),
         onClear: () => this.handleClear(),
         onStop: () => this.handleStop(),
         onNewSession: () => void this.plugin.newChat(this),
@@ -256,7 +257,7 @@ export class ObsidianChatView extends ItemView {
       if (i === rememberedFrom && i > 0) chat.addDivider();
       switch (entry.type) {
         case "user":
-          chat.addUserMessage(entry.text ?? "", entry.selection, entry.skills);
+          chat.addUserMessage(entry.text ?? "", entry.selection, entry.skills, entry.attachments);
           break;
         case "assistant":
           chat.addAssistantMessage(entry.text ?? "", entry);
@@ -292,7 +293,7 @@ export class ObsidianChatView extends ItemView {
     switch (event.kind) {
       case "message": {
         const entry = event.entry;
-        if (entry.type === "user") chat.addUserMessage(entry.text ?? "", entry.selection, entry.skills);
+        if (entry.type === "user") chat.addUserMessage(entry.text ?? "", entry.selection, entry.skills, entry.attachments);
         else if (entry.type === "assistant") chat.addAssistantMessage(entry.text ?? "", entry);
         else if (entry.type === "error") chat.addError(entry.text ?? "");
         else if (entry.type === "notice") chat.addNotice(entry.text ?? "");
@@ -351,10 +352,22 @@ export class ObsidianChatView extends ItemView {
 
   private async handleUserMessage(
     text: string,
-    selection: SelectionScope | null
+    selection: SelectionScope | null,
+    pending: PendingAttachment[] = []
   ): Promise<void> {
-    if (!this.sessionId) return;
-    const outcome = await this.plugin.sessions.run(this.sessionId, text, selection);
+    // The session it was sent in, even if the pane moves on while files are written.
+    const sessionId = this.sessionId;
+    if (!sessionId) return;
+    let attachments: Awaited<ReturnType<typeof savePending>> = [];
+    if (pending.length > 0) {
+      try {
+        attachments = await savePending(this.app, pending);
+      } catch (e) {
+        new Notice(`Couldn't attach the files: ${e instanceof Error ? e.message : String(e)}`);
+        return;
+      }
+    }
+    const outcome = await this.plugin.sessions.run(sessionId, text, selection, attachments);
     if (outcome === "busy") {
       new Notice("Please wait for the current response to complete.");
     }

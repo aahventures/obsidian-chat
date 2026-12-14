@@ -11,6 +11,7 @@ import type {
 import { resolveModel, isWebUrl } from "../types";
 import { compactionThreshold, summariesAsText } from "./compaction";
 import { logApi, loggable } from "./debug";
+import { missingAttachmentText, type LoadedAttachment } from "../attachments";
 
 /** Shared with the Models API call in settings.ts. */
 export const ANTHROPIC_API_BASE = "https://api.anthropic.com/v1";
@@ -273,18 +274,43 @@ function withConversationCacheBreakpoint(
   return [...apiMessages.slice(0, -1), { ...last, content }];
 }
 
+/**
+ * An image or PDF as an Anthropic content block, or a note in its place when
+ * the file couldn't be read. Text files are already in the message's text.
+ */
+function attachmentBlock(a: LoadedAttachment): Record<string, unknown> {
+  if (!a.data) return { type: "text", text: missingAttachmentText(a) };
+  if (a.kind === "pdf") {
+    return {
+      type: "document",
+      source: { type: "base64", media_type: "application/pdf", data: a.data },
+      title: a.name,
+    };
+  }
+  return { type: "image", source: { type: "base64", media_type: a.mediaType, data: a.data } };
+}
+
+function fileBlocks(attachments: LoadedAttachment[] | undefined): Record<string, unknown>[] {
+  return (attachments ?? []).filter((a) => a.kind !== "text").map(attachmentBlock);
+}
+
 function toAnthropicMessage(msg: UnifiedMessage): Record<string, unknown> {
   if (typeof msg.content === "string") {
-    return { role: msg.role, content: msg.content };
+    const files = fileBlocks(msg.attachments);
+    if (files.length === 0) return { role: msg.role, content: msg.content };
+    // Files first, then the text: Anthropic's advice for images and documents.
+    return { role: msg.role, content: [...files, { type: "text", text: msg.content }] };
   }
 
   // Content blocks (tool_use responses from assistant, tool_result from user)
   const blocks = msg.content.map((block) => {
     if (block.type === "tool_result") {
+      const files = fileBlocks(block.attachments);
       return {
         type: "tool_result",
         tool_use_id: block.tool_use_id,
-        content: block.content,
+        // A tool that read an image or PDF hands it over in its result.
+        content: files.length > 0 ? [{ type: "text", text: block.content || "(empty)" }, ...files] : block.content,
         is_error: block.is_error || false,
       };
     }

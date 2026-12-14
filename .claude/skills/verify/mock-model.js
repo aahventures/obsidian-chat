@@ -36,6 +36,10 @@
 // "[Context: ...]" line, which can hold your editor selection, and the
 // selection-scope block) are skipped, so selected text can't script a call.
 //
+// A user message with attachments has its content as parts; its text parts
+// are read. The user message the plugin adds after tool results, carrying the
+// images a tool read, isn't taken for yours.
+//
 // Limits: one tool call per round (parallel calls in one response aren't
 // produced), and the plugin stops a turn after its max tool iterations (20 by
 // default), so script fewer calls than that.
@@ -106,16 +110,25 @@ function toolPairingError(messages) {
   return null;
 }
 
+/** A message's text: the string, or its text parts when it carries attachments. */
+function textOf(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((p) => p?.type === "text").map((p) => p.text).join("\n");
+}
+
+/** The user message the plugin adds after tool results with the images a tool read. */
+const TOOL_FILES = "[The files the tool results above read.]";
+
 function reply(messages, n) {
   let lastUser = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]?.role === "user") {
+    if (messages[i]?.role === "user" && !textOf(messages[i].content).startsWith(TOOL_FILES)) {
       lastUser = i;
       break;
     }
   }
-  const content = messages[lastUser]?.content;
-  const { calls, broken } = scriptedCalls(typeof content === "string" ? content : "");
+  const { calls, broken } = scriptedCalls(textOf(messages[lastUser]?.content));
   const results = messages.slice(lastUser + 1).filter((m) => m?.role === "tool");
   if (broken.length > 0) {
     console.error(`couldn't parse call line(s): ${broken.join(" | ")}`);

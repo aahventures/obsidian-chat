@@ -79,7 +79,8 @@ export const TOOL_DEFINITIONS: UnifiedToolDef[] = [
   },
   {
     name: "read_file",
-    description: "Read the full content of any file in the vault by its path.",
+    description:
+      "Read the full content of any file in the vault by its path. For an image (PNG, JPEG, GIF, WebP and others) or a PDF, the file itself is attached to the result so you can see it.",
     inputSchema: {
       type: "object",
       properties: {
