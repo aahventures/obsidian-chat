@@ -8,6 +8,7 @@ import type {
 import { sendAnthropicMessage } from "./anthropic";
 import { sendOpenAIMessage, clearOpenAIState } from "./openai";
 import { sendCustomMessage } from "./custom";
+import { searchesAsText } from "./search-history";
 
 /**
  * Dispatches a message to the appropriate provider adapter.
@@ -31,10 +32,11 @@ export async function sendMessage(
     if (settings.provider === "anthropic") {
       return sendAnthropicMessage(settings, messages, tools, systemPrompt);
     }
+    // Anthropic's searches can't go to another provider: they get a note of each.
     if (settings.provider === "custom") {
-      return sendCustomMessage(settings, messages, tools, systemPrompt);
+      return sendCustomMessage(settings, searchesAsText(messages), tools, systemPrompt);
     }
-    return sendOpenAIMessage(settings, messages, tools, systemPrompt, openaiState);
+    return sendOpenAIMessage(settings, searchesAsText(messages), tools, systemPrompt, openaiState);
   };
 
   try {

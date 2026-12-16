@@ -16,6 +16,7 @@ import { resolveModel } from "../types";
 import { sendMessage } from "../api/client";
 import { clearOpenAIState } from "../api/openai";
 import { returnsSummary, isSummary } from "../api/compaction";
+import { searchNote, withoutSearchResults } from "../api/search-history";
 import { TOOL_DEFINITIONS } from "../tools/registry";
 import { executeTool, skillResult, skippedReason } from "../tools/executor";
 import { buildContext } from "./context";
@@ -186,9 +187,9 @@ export class AgentLoop {
     return isSummary(this.messages[0]);
   }
 
-  /** Export API messages for persistence */
+  /** Export API messages for persistence: without search results, which are large. */
   exportMessages(): UnifiedMessage[] {
-    return this.messages;
+    return withoutSearchResults(this.messages);
   }
 
   /** Restore API messages from persistence */
@@ -255,6 +256,11 @@ export class AgentLoop {
             parts.push(JSON.stringify(block.input, null, 2));
             parts.push("```");
             parts.push(``);
+          } else if (block.type === "web_search") {
+            parts.push(`### Web search`);
+            parts.push(``);
+            parts.push(searchNote(block));
+            parts.push(``);
           } else if (block.type === "compaction") {
             parts.push(`### Summary of the earlier conversation`);
             parts.push(``);
@@ -306,6 +312,9 @@ export class AgentLoop {
     // matches turns by it.
     const build = (...extra: string[]) => [...parts, ...extra, userMessage].join("\n\n");
     const turn: UnifiedMessage = { role: "user", content: build() };
+    // Earlier turns' searches leave a note: their results go only to the turn
+    // that ran them (search-history.ts).
+    this.messages = withoutSearchResults(this.messages);
     this.messages.push(turn);
 
     // Prune if conversation is too long
@@ -436,8 +445,8 @@ export class AgentLoop {
         callbacks.onResponse(text, cited);
       }
 
-      // Append assistant message to history. Not an empty one (a response that
-      // was only server-side searches): the API rejects empty content.
+      // Append assistant message to history, its searches included, so the
+      // next step sees them. Not an empty one: the API rejects empty content.
       const kept = summaryAt > 0 ? response.content.slice(summaryAt) : response.content;
       if (kept.length > 0) this.messages.push({ role: "assistant", content: kept });
 
@@ -451,7 +460,7 @@ export class AgentLoop {
           }
         } else if (response.stopReason === "pause_turn") {
           // The server's search loop ran out of steps before it wrote anything.
-          // Its blocks aren't kept, so it can't be resumed; say so, not nothing.
+          // The loop doesn't resume it; say so, not nothing.
           callbacks.onError("The web search stopped before an answer was written. Ask again, or narrow the question.");
         }
         return;

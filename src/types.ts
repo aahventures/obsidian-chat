@@ -55,8 +55,11 @@ export const DEFAULT_SETTINGS: ChatSettings = {
 // ─── Unified Message Format ─────────────────────────────────────────────────
 
 export interface ContentBlock {
-  /** "compaction": Anthropic's summary of everything before it, in `content`. */
-  type: "text" | "tool_use" | "tool_result" | "compaction";
+  /**
+   * "compaction": Anthropic's summary of everything before it, in `content`.
+   * "web_search": a search the provider ran, where it ran (see search-history.ts).
+   */
+  type: "text" | "tool_use" | "tool_result" | "compaction" | "web_search";
   text?: string;
   id?: string;
   name?: string;
@@ -64,6 +67,15 @@ export interface ContentBlock {
   tool_use_id?: string;
   content?: string;
   is_error?: boolean;
+  /** On "web_search": what it searched for, what it found, or why it failed. */
+  query?: string;
+  results?: WebSource[];
+  error?: string;
+  /**
+   * On "web_search": the provider's own blocks for it, results included, sent
+   * back as they are while the turn that ran it lasts. Not saved.
+   */
+  raw?: unknown[];
 }
 
 export interface UnifiedMessage {

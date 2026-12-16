@@ -5,11 +5,11 @@ import type {
   UnifiedToolDef,
   UnifiedResponse,
   ContentBlock,
-  WebSearch,
   WebSource,
 } from "../types";
 import { resolveModel, isWebUrl } from "../types";
 import { compactionThreshold, summariesAsText } from "./compaction";
+import { searchNote } from "./search-history";
 import { logApi, loggable } from "./debug";
 
 /** Shared with the Models API call in settings.ts. */
@@ -49,7 +49,11 @@ export async function sendAnthropicMessage(
         cache_control: { type: "ephemeral" },
       },
     ],
-    messages: withConversationCacheBreakpoint(sent.map(toAnthropicMessage)),
+    // A search goes back as the API sent it only while the tool is on: with
+    // it off, or once its results are dropped, the model gets a note of it.
+    messages: withConversationCacheBreakpoint(
+      sent.map((m) => toAnthropicMessage(m, settings.enableWebSearch))
+    ),
   };
   const headers: Record<string, string> = {
     "x-api-key": settings.apiKey,
@@ -135,12 +139,13 @@ export async function sendAnthropicMessage(
 
   const data = response.json;
   const blocks = data.content as AnthropicContentBlock[];
+  const content = historyOf(blocks);
 
   return {
-    content: blocks
-      .map(fromAnthropicBlock)
-      .filter((b): b is ContentBlock => b !== null),
-    searches: searchesOf(blocks),
+    content,
+    searches: content
+      .filter((b) => b.type === "web_search")
+      .map((b) => ({ query: b.query ?? "", results: b.results ?? [], ...(b.error ? { error: b.error } : {}) })),
     ...citationsOf(blocks),
     stopReason: data.stop_reason === "end_turn" ? "end_turn" : data.stop_reason,
     model: typeof data.model === "string" ? data.model : undefined,
@@ -183,37 +188,46 @@ interface AnthropicSearchResult {
 }
 
 /**
- * The searches the response ran, each with what it searched for (from its
- * server_tool_use) and what came back. Shown as rows, so the user can see
- * whether a search really happened. Not kept in the history: the model's
- * reply carries what it took from them, as before.
+ * The response's blocks as the history keeps them. Each search (a
+ * server_tool_use and the web_search_tool_result answering it) becomes one
+ * "web_search" block where its result is, with what it searched for and what
+ * came back, and the two blocks themselves to send back while the turn lasts
+ * (search-history.ts). The loop also shows each as a row, so the user can see
+ * whether a search really happened. A result whose call is missing keeps no
+ * blocks: one without the other is rejected.
  */
-function searchesOf(blocks: AnthropicContentBlock[]): WebSearch[] {
-  const queries = new Map<string, string>();
+function historyOf(blocks: AnthropicContentBlock[]): ContentBlock[] {
+  const calls = new Map<string, AnthropicContentBlock>();
   for (const b of blocks) {
-    if (b.type === "server_tool_use" && b.name === "web_search" && b.id) {
-      const q = b.input?.query;
-      queries.set(b.id, typeof q === "string" ? q : "");
-    }
+    if (b.type === "server_tool_use" && b.name === "web_search" && b.id) calls.set(b.id, b);
   }
-  const searches: WebSearch[] = [];
+  const out: ContentBlock[] = [];
   for (const b of blocks) {
-    if (b.type !== "web_search_tool_result") continue;
-    const query = queries.get(b.tool_use_id ?? "") ?? "";
+    if (b.type !== "web_search_tool_result") {
+      const kept = fromAnthropicBlock(b);
+      if (kept) out.push(kept);
+      continue;
+    }
+    const call = calls.get(b.tool_use_id ?? "");
+    const q = call?.input?.query;
+    const query = typeof q === "string" ? q : "";
+    const raw = call ? { raw: [call, b] } : {};
     // A list on success; an object with an error_code on failure (still HTTP 200).
     if (Array.isArray(b.content)) {
-      searches.push({
+      out.push({
+        type: "web_search",
         query,
         results: b.content
           .filter((r): r is AnthropicSearchResult & { url: string } => isWebUrl(r.url))
           .map((r) => ({ title: r.title || r.url, url: r.url })),
+        ...raw,
       });
     } else {
       const code = b.content && typeof b.content === "object" ? b.content.error_code : undefined;
-      searches.push({ query, results: [], error: code || "unknown_error" });
+      out.push({ type: "web_search", query, results: [], error: code || "unknown_error", ...raw });
     }
   }
-  return searches;
+  return out;
 }
 
 /**
@@ -273,44 +287,51 @@ function withConversationCacheBreakpoint(
   return [...apiMessages.slice(0, -1), { ...last, content }];
 }
 
-function toAnthropicMessage(msg: UnifiedMessage): Record<string, unknown> {
+function toAnthropicMessage(msg: UnifiedMessage, searchOn: boolean): Record<string, unknown> {
   if (typeof msg.content === "string") {
     return { role: msg.role, content: msg.content };
   }
 
   // Content blocks (tool_use responses from assistant, tool_result from user)
-  const blocks = msg.content.map((block) => {
-    if (block.type === "tool_result") {
-      return {
-        type: "tool_result",
-        tool_use_id: block.tool_use_id,
-        content: block.content,
-        is_error: block.is_error || false,
-      };
+  const blocks = msg.content.flatMap((block): Record<string, unknown>[] => {
+    if (block.type === "web_search") {
+      return searchOn && block.raw ? (block.raw as Record<string, unknown>[]) : [{ type: "text", text: searchNote(block) }];
     }
-    if (block.type === "tool_use") {
-      return {
-        type: "tool_use",
-        id: block.id,
-        name: block.name,
-        input: block.input,
-      };
-    }
-    // Sent back as is: the API drops everything before it.
-    if (block.type === "compaction") {
-      return { type: "compaction", content: block.content };
-    }
-    return { type: "text", text: block.text };
+    return [toAnthropicBlock(block)];
   }).filter((b) => !(b.type === "text" && !b.text));
 
   return { role: msg.role, content: blocks };
+}
+
+function toAnthropicBlock(block: ContentBlock): Record<string, unknown> {
+  if (block.type === "tool_result") {
+    return {
+      type: "tool_result",
+      tool_use_id: block.tool_use_id,
+      content: block.content,
+      is_error: block.is_error || false,
+    };
+  }
+  if (block.type === "tool_use") {
+    return {
+      type: "tool_use",
+      id: block.id,
+      name: block.name,
+      input: block.input,
+    };
+  }
+  // Sent back as is: the API drops everything before it.
+  if (block.type === "compaction") {
+    return { type: "compaction", content: block.content };
+  }
+  return { type: "text", text: block.text };
 }
 
 function fromAnthropicBlock(block: AnthropicContentBlock): ContentBlock | null {
   if (block.type === "compaction") {
     return typeof block.content === "string" ? { type: "compaction", content: block.content } : null;
   }
-  // Server-side search: reported separately (searchesOf), not part of the history.
+  // Searches are kept by historyOf, as pairs; thinking isn't kept.
   if (
     block.type === "web_search_tool_result" ||
     block.type === "server_tool_use" ||
