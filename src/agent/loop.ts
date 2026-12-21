@@ -13,6 +13,7 @@ import type {
   UnifiedResponse,
 } from "../types";
 import { resolveModel } from "../types";
+import { AnthropicTurn } from "../api/anthropic";
 import { sendMessage } from "../api/client";
 import { clearOpenAIState } from "../api/openai";
 import { returnsSummary, isSummary } from "../api/compaction";
@@ -74,12 +75,13 @@ export function trimToTurns(messages: UnifiedMessage[], max = messages.length): 
 }
 
 /** A web search as a tool row's result: its pages as links, or why it failed. */
-function searchResult(search: WebSearch): ToolResult {
+function searchResult(search: WebSearch, provider: ChatSettings["provider"]): ToolResult {
   if (search.error) {
     const code = search.error === "failed" ? "" : ` (${search.error})`;
     return { result: `The search failed${code}.`, isError: true };
   }
   if (search.results.length === 0) {
+    if (provider === "anthropic") return { result: "The search returned no pages.", isError: false };
     return {
       result: "The search ran, but the provider doesn't say which pages it found. The pages the reply used are listed under it.",
       isError: false,
@@ -355,6 +357,9 @@ export class AgentLoop {
 
     debugLog(this.app, "USER_MESSAGE", { userMessage, hasSelection: !!selection });
 
+    // Only this run can replay provider blocks. They never enter a snapshot,
+    // another turn (including after Stop), or the exported transcript.
+    const anthropicTurn = new AnthropicTurn();
     const maxIterations = this.settings.maxIterations || 20;
 
     for (let i = 0; i < maxIterations; i++) {
@@ -380,7 +385,8 @@ export class AgentLoop {
           this.messages,
           TOOL_DEFINITIONS,
           systemPrompt,
-          requestState
+          requestState,
+          anthropicTurn
         );
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
@@ -400,8 +406,8 @@ export class AgentLoop {
       // the blocks ahead of it in this response are kept: the history opens
       // with the latest summary. (A response that searched can compact more
       // than once.)
-      const summaryAt = response.content.map((b) => b.type).lastIndexOf("compaction");
-      if (summaryAt !== -1) {
+      const kept = response.history ?? response.content;
+      if (kept[0]?.type === "compaction") {
         this.messages = [];
         callbacks.onCompacted?.();
       }
@@ -418,20 +424,12 @@ export class AgentLoop {
       for (const search of response.searches ?? []) {
         const id = uniqueId("search-");
         callbacks.onToolCall(id, "web_search", { query: search.query });
-        callbacks.onToolResult(id, "web_search", searchResult(search));
+        callbacks.onToolResult(id, "web_search", searchResult(search, sent.provider));
       }
 
       // Process response content blocks
-      const toolCalls: ContentBlock[] = [];
-      const textParts: string[] = [];
-
-      for (const block of response.content) {
-        if (block.type === "text" && block.text) {
-          textParts.push(block.text);
-        } else if (block.type === "tool_use") {
-          toolCalls.push(block);
-        }
-      }
+      const toolCalls = kept.filter((b) => b.type === "tool_use");
+      const textParts = response.content.flatMap((b) => b.type === "text" && b.text ? [b.text] : []);
 
       // Emit any text before tool calls (skip if ask_user is coming to avoid
       // rendering the question twice: once as text and once via showAskUser)
@@ -444,10 +442,12 @@ export class AgentLoop {
         callbacks.onResponse(text, cited);
       }
 
-      // Append assistant message to history. Not an empty one (a response that
-      // was only server-side searches): the API rejects empty content.
-      const kept = summaryAt > 0 ? response.content.slice(summaryAt) : response.content;
-      if (kept.length > 0) this.messages.push({ role: "assistant", content: kept });
+      // A save or Stop mid-step (e.g. during ask_user) must keep the search
+      // notes and completed edits, without leaving unanswered tool_use blocks.
+      const pending = new Set(toolCalls);
+      const answered = () => pending.size ? kept.filter((b) => !pending.has(b)) : kept;
+      const assistant: UnifiedMessage = { role: "assistant", content: answered() };
+      if (assistant.content.length) this.messages.push(assistant);
 
       // If no tool calls, we're done
       if (toolCalls.length === 0) {
@@ -459,7 +459,7 @@ export class AgentLoop {
           }
         } else if (response.stopReason === "pause_turn") {
           // The server's search loop ran out of steps before it wrote anything.
-          // Its blocks aren't kept, so it can't be resumed; say so, not nothing.
+          // The loop doesn't resume it; say so, not nothing.
           callbacks.onError("The web search stopped before an answer was written. Ask again, or narrow the question.");
         }
         return;
@@ -487,18 +487,22 @@ export class AgentLoop {
         );
         if (stopped()) return;
 
-        callbacks.onToolResult(toolId, tc.name!, result);
-
+        // Keep one user message for the whole batch of results. Once complete,
+        // the original history array identifies the exact blocks to replay.
+        if (t === 0) {
+          if (!assistant.content.length) this.messages.push(assistant);
+          this.messages.push({ role: "user", content: resultBlocks });
+        }
+        pending.delete(tc);
+        assistant.content = answered();
         resultBlocks.push({
           type: "tool_result",
           tool_use_id: tc.id,
           content: result.result,
           is_error: result.isError,
         });
+        callbacks.onToolResult(toolId, tc.name!, result);
       }
-
-      // Append tool results as user message
-      this.messages.push({ role: "user", content: resultBlocks });
     }
 
     // If we get here, we hit the iteration limit

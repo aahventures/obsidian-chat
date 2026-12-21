@@ -97,6 +97,11 @@ Skills are saved instructions for a kind of task, in Claude Code's format: a fol
 Multiple conversations can be open at once. Each keeps its own transcript and
 its own agent state, so context never carries between them.
 
+When Claude searches the web and then uses a vault tool, it keeps the search
+results available for the rest of that reply. Later turns and saved chats
+use a short record of the query, links or error. The chat still shows the
+search results as links and the sources cited in the reply.
+
 - **New chat** starts a session; existing ones keep their history.
 - Once more than one session exists, a dropdown appears in the chat header to
   switch between them. Sessions are named after their first message.
@@ -123,7 +128,7 @@ its own agent state, so context never carries between them.
 |----------|-----|
 | Two providers only | Simplicity. Anthropic and OpenAI cover the best models. |
 | No streaming | Obsidian's `requestUrl()` doesn't support it. Required for mobile. |
-| Conversation persistence | Chat history survives Obsidian restarts. Stored locally in `chat-state.json`, never synced. |
+| Conversation persistence | Chat history survives Obsidian restarts. `chat-state.json` lives in the plugin folder and may sync with it. |
 | No vault indexing | Linear search capped at results limit. Avoids mobile memory issues. |
 | Svelte 5 UI | Compiles away to vanilla JS. Reactive state without React's runtime overhead. |
 | Right sidebar on mobile | Slides in from the edge, keeping your document underneath. |
