@@ -5,7 +5,7 @@ import type {
   UnifiedResponse,
   OpenAIConversationState,
 } from "../types";
-import { sendAnthropicMessage } from "./anthropic";
+import { AnthropicTurn, sendAnthropicMessage } from "./anthropic";
 import { sendOpenAIMessage, clearOpenAIState } from "./openai";
 import { sendCustomMessage } from "./custom";
 
@@ -18,7 +18,8 @@ export async function sendMessage(
   messages: UnifiedMessage[],
   tools: UnifiedToolDef[],
   systemPrompt: string,
-  openaiState: OpenAIConversationState
+  openaiState: OpenAIConversationState,
+  anthropicTurn = new AnthropicTurn()
 ): Promise<UnifiedResponse> {
   // An OpenAI chain only holds the turns that went through it. Once a turn goes
   // to another provider, chaining past it would send OpenAI just the newest
@@ -29,8 +30,9 @@ export async function sendMessage(
 
   const doSend = () => {
     if (settings.provider === "anthropic") {
-      return sendAnthropicMessage(settings, messages, tools, systemPrompt);
+      return sendAnthropicMessage(settings, messages, tools, systemPrompt, anthropicTurn);
     }
+    anthropicTurn.clear();
     if (settings.provider === "custom") {
       return sendCustomMessage(settings, messages, tools, systemPrompt);
     }

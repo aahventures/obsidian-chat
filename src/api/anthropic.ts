@@ -10,12 +10,30 @@ import type {
 } from "../types";
 import { resolveModel, isWebUrl } from "../types";
 import { compactionThreshold, summariesAsText } from "./compaction";
+import { searchNote } from "./search-history";
 import { logApi, loggable } from "./debug";
 
 /** Shared with the Models API call in settings.ts. */
 export const ANTHROPIC_API_BASE = "https://api.anthropic.com/v1";
 export const ANTHROPIC_VERSION = "2023-06-01";
 const ANTHROPIC_API_URL = `${ANTHROPIC_API_BASE}/messages`;
+
+/**
+ * One agent run. The saved history contains plain text search notes. During
+ * the run, the same history arrays also identify the exact assistant messages
+ * to replay, including signed thinking, citations and encrypted search results.
+ * Rebuilding pairs at the result position would reorder parallel calls.
+ */
+export class AnthropicTurn {
+  model = "";
+  readonly replies = new Map<ContentBlock[], AnthropicContentBlock[]>();
+  readonly pending = new Map<string, string>();
+
+  clear(): void {
+    this.replies.clear();
+    this.pending.clear();
+  }
+}
 
 /**
  * Sends a message to the Anthropic Messages API via requestUrl().
@@ -29,9 +47,13 @@ export async function sendAnthropicMessage(
   settings: ChatSettings,
   messages: UnifiedMessage[],
   tools: UnifiedToolDef[],
-  systemPrompt: string
+  systemPrompt: string,
+  turn = new AnthropicTurn()
 ): Promise<UnifiedResponse> {
   const model = resolveModel(settings);
+  if (!settings.enableWebSearch || model !== turn.model) turn.clear();
+  turn.model = model;
+
   // Past the threshold the API summarizes everything before the newest turn
   // into a compaction block and answers from that. Models without it are
   // trimmed by the loop instead, and get any earlier summary as text.
@@ -49,7 +71,7 @@ export async function sendAnthropicMessage(
         cache_control: { type: "ephemeral" },
       },
     ],
-    messages: withConversationCacheBreakpoint(sent.map(toAnthropicMessage)),
+    messages: withConversationCacheBreakpoint(sent.map((m) => toAnthropicMessage(m, turn))),
   };
   const headers: Record<string, string> = {
     "x-api-key": settings.apiKey,
@@ -137,10 +159,7 @@ export async function sendAnthropicMessage(
   const blocks = data.content as AnthropicContentBlock[];
 
   return {
-    content: blocks
-      .map(fromAnthropicBlock)
-      .filter((b): b is ContentBlock => b !== null),
-    searches: searchesOf(blocks),
+    ...historyOf(blocks, turn, settings.enableWebSearch && data.stop_reason === "tool_use"),
     ...citationsOf(blocks),
     stopReason: data.stop_reason === "end_turn" ? "end_turn" : data.stop_reason,
     model: typeof data.model === "string" ? data.model : undefined,
@@ -159,7 +178,7 @@ export async function sendAnthropicMessage(
 // ─── Format Conversions ─────────────────────────────────────────────────────
 
 interface AnthropicContentBlock {
-  type: "text" | "tool_use" | "web_search_tool_result" | "server_tool_use" | "thinking" | "compaction";
+  type: "text" | "tool_use" | "web_search_tool_result" | "server_tool_use" | "thinking" | "redacted_thinking" | "compaction";
   text?: string;
   /**
    * A compaction block's summary; a web_search_tool_result's results (a list),
@@ -169,7 +188,13 @@ interface AnthropicContentBlock {
   /** On a web_search_tool_result: the server_tool_use it answers. */
   tool_use_id?: string;
   /** On a text block: where its claims come from. */
-  citations?: Array<{ type?: string; url?: string; title?: string | null; cited_text?: string }> | null;
+  citations?: Array<{
+    type?: string;
+    url?: string;
+    title?: string | null;
+    cited_text?: string;
+    encrypted_index?: string;
+  }> | null;
   thinking?: string;
   id?: string;
   name?: string;
@@ -177,43 +202,86 @@ interface AnthropicContentBlock {
 }
 
 interface AnthropicSearchResult {
+  encrypted_content?: string;
   type?: string;
   url?: string;
   title?: string;
 }
 
 /**
- * The searches the response ran, each with what it searched for (from its
- * server_tool_use) and what came back. Shown as rows, so the user can see
- * whether a search really happened. Not kept in the history: the model's
- * reply carries what it took from them, as before.
+ * A server call mixed with client tools can be deferred. Its result then
+ * opens the *next* response, after the user's tool_result message. Show and
+ * record a search only once a result actually arrives. A result without a
+ * matching call is still useful as a note but can't be replayed verbatim.
  */
-function searchesOf(blocks: AnthropicContentBlock[]): WebSearch[] {
-  const queries = new Map<string, string>();
-  for (const b of blocks) {
-    if (b.type === "server_tool_use" && b.name === "web_search" && b.id) {
-      const q = b.input?.query;
-      queries.set(b.id, typeof q === "string" ? q : "");
-    }
-  }
+function historyOf(blocks: AnthropicContentBlock[], turn: AnthropicTurn, continuing: boolean) {
+  const content: ContentBlock[] = [];
+  const history: ContentBlock[] = [];
   const searches: WebSearch[] = [];
-  for (const b of blocks) {
-    if (b.type !== "web_search_tool_result") continue;
-    const query = queries.get(b.tool_use_id ?? "") ?? "";
-    // A list on success; an object with an error_code on failure (still HTTP 200).
-    if (Array.isArray(b.content)) {
-      searches.push({
-        query,
-        results: b.content
-          .filter((r): r is AnthropicSearchResult & { url: string } => isWebUrl(r.url))
-          .map((r) => ({ title: r.title || r.url, url: r.url })),
-      });
+  // turn.pending holds calls deferred by the previous response.
+  const pending = new Map<string, string>();
+  let start = 0;
+  let replay = continuing;
+  for (const [i, b] of blocks.entries()) {
+    if (b.type === "server_tool_use") {
+      if (b.name !== "web_search" || !b.id) {
+        replay = false;
+        continue;
+      }
+      const query = b.input?.query;
+      pending.set(b.id, typeof query === "string" ? query : "");
+    } else if (b.type === "web_search_tool_result") {
+      const id = b.tool_use_id ?? "";
+      const query = pending.get(id) ?? turn.pending.get(id);
+      pending.delete(id);
+      turn.pending.delete(id);
+      const search = searchResult(b, query ?? "");
+      searches.push(search);
+      history.push({ type: "text", text: searchNote(search) });
+      // A malformed result can't be repaired by reconstructing or omitting
+      // a single block. Fall back to the text history for the whole exchange.
+      const incomplete = Array.isArray(b.content)
+        ? b.content.some((r) => !r.encrypted_content)
+        : !b.content || typeof b.content !== "object" || !b.content.error_code;
+      if (query === undefined || incomplete) replay = false;
     } else {
-      const code = b.content && typeof b.content === "object" ? b.content.error_code : undefined;
-      searches.push({ query, results: [], error: code || "unknown_error" });
+      if (b.citations?.some((c) => c.type === "web_search_result_location" && !c.encrypted_index)) {
+        replay = false;
+      }
+      const kept = fromAnthropicBlock(b);
+      if (!kept) continue;
+      if (kept.type === "compaction") {
+        // The API ignores everything before its most recent summary.
+        turn.clear();
+        pending.clear();
+        start = i;
+        history.length = 0;
+        replay = continuing;
+      }
+      content.push(kept);
+      history.push(kept);
     }
   }
-  return searches;
+  // A deferred call must be answered in the immediately following response.
+  if (!replay || turn.pending.size) {
+    turn.clear();
+  } else {
+    turn.replies.set(history, blocks.slice(start));
+    for (const [id, query] of pending) turn.pending.set(id, query);
+  }
+  return { content, history, searches };
+}
+
+function searchResult(b: AnthropicContentBlock, query: string): WebSearch {
+  // A list on success, an object with an error_code on failure (still HTTP 200).
+  if (Array.isArray(b.content)) {
+    const results = b.content
+      .filter((r): r is AnthropicSearchResult & { url: string } => isWebUrl(r.url))
+      .map((r) => ({ title: r.title || r.url, url: r.url }));
+    return { query, results };
+  }
+  const code = b.content && typeof b.content === "object" ? b.content.error_code : undefined;
+  return { query, results: [], error: code || "unknown_error" };
 }
 
 /**
@@ -273,10 +341,13 @@ function withConversationCacheBreakpoint(
   return [...apiMessages.slice(0, -1), { ...last, content }];
 }
 
-function toAnthropicMessage(msg: UnifiedMessage): Record<string, unknown> {
+function toAnthropicMessage(msg: UnifiedMessage, turn: AnthropicTurn): Record<string, unknown> {
   if (typeof msg.content === "string") {
     return { role: msg.role, content: msg.content };
   }
+
+  const original = turn.replies.get(msg.content);
+  if (original) return { role: msg.role, content: original };
 
   // Content blocks (tool_use responses from assistant, tool_result from user)
   const blocks = msg.content.map((block) => {
@@ -310,14 +381,6 @@ function fromAnthropicBlock(block: AnthropicContentBlock): ContentBlock | null {
   if (block.type === "compaction") {
     return typeof block.content === "string" ? { type: "compaction", content: block.content } : null;
   }
-  // Server-side search: reported separately (searchesOf), not part of the history.
-  if (
-    block.type === "web_search_tool_result" ||
-    block.type === "server_tool_use" ||
-    block.type === "thinking"
-  ) {
-    return null;
-  }
   if (block.type === "tool_use") {
     return {
       type: "tool_use",
@@ -326,8 +389,7 @@ function fromAnthropicBlock(block: AnthropicContentBlock): ContentBlock | null {
       input: block.input,
     };
   }
-  // Skip blocks with no text content (safety net)
-  if (!block.text) {
+  if (block.type !== "text" || !block.text) {
     return null;
   }
   return { type: "text", text: block.text };
