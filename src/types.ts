@@ -83,6 +83,8 @@ export interface UnifiedToolDef {
 
 export interface UnifiedResponse {
   content: ContentBlock[];
+  /** When different from the displayed blocks, the history to keep (e.g. search notes). */
+  history?: ContentBlock[];
   stopReason: "end_turn" | "tool_use" | "max_tokens" | "stop" | string;
   usage?: {
     /** Uncached input only. Total input is this plus the two cache counts. */
